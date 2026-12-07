@@ -4,7 +4,8 @@ param(
     [string]$VisualCpp,
     [string]$VisualCppHeaders,
     [string]$WindowsSdk,
-    [string]$ToolRoot
+    [string]$ToolRoot,
+    [string]$OutputDirectory
 )
 
 $ErrorActionPreference = 'Stop'
@@ -55,7 +56,7 @@ foreach ($required in @($compiler,$linker,$sdkInclude,$sdkLibrary,$VisualCppHead
     if (-not (Test-Path -LiteralPath $required)) { throw "Missing build dependency $required" }
 }
 
-$output = Join-Path $PSScriptRoot 'bin'
+$output = if ($OutputDirectory) { [IO.Path]::GetFullPath($OutputDirectory) } else { Join-Path $PSScriptRoot 'bin' }
 New-Item -Path $output -ItemType Directory -Force | Out-Null
 $oldInclude = $env:INCLUDE
 $oldLibrary = $env:LIB
@@ -64,7 +65,7 @@ try {
     $env:INCLUDE = "$VisualCppHeaders;$sdkInclude"
     $env:LIB = "$(Join-Path $VisualCpp 'lib\amd64');$sdkLibrary"
     $env:PATH = "$compilerBin;$oldPath"
-    $objects = foreach ($module in @('bridge','sketch','hole')) {
+    $objects = foreach ($module in @('bridge','assembly','assembly_inspect','assembly_constraints','assembly_analysis','assembly_explode','sketch','cut','revolve','sweep','surface','hole','slot','chamfer','round','pattern','sheet_base','sheet_bend')) {
         $source = Join-Path $PSScriptRoot "$module.c"
         $object = Join-Path $output "$module.obj"
         & $compiler /nologo /c /MT /O2 /W4 /WX /wd4127 /GS /fp:precise /DPRO_MACHINE=36 /DPRO_OS=4 "/I$ptcInclude" "/Fo$object" $source | Out-Host

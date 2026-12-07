@@ -1,5 +1,8 @@
 /bin/
 /session/
+/session-live/
+/session-live-*/
+/session-assembly-mvp/
 /build-tools/
 /node_modules/
 

@@ -13,73 +13,315 @@ if (options.length && (options.length !== 2 || options[0] !== '--session' || !op
 const session = resolve(options[1] || process.env.CREO2_BRIDGE_SESSION || join(launchedFrom, 'session'));
 const queue = join(session, 'queue');
 const models = join(session, 'models');
+const bridgeProtocol = 9;
 const mmLimit = 100_000;
 const idLimit = 2_147_483_647;
 const modelPattern = '^[A-Za-z][A-Za-z0-9_]{0,29}(?![\\s\\S])';
-const reservedName = /^(con|prn|aux|nul|com[0-9]|lpt[0-9]|mmns_part_solid)$/i;
+const reservedName = /^(con|prn|aux|nul|com[0-9]|lpt[0-9]|mmns_part_solid|mmns_part_sheetmetal)$/i;
 const nameField = { type: 'string', pattern: modelPattern, description: 'Creo model name without an extension.' };
 const sizeField = { type: 'number', exclusiveMinimum: 0, maximum: mmLimit };
 const offsetField = { type: 'number', minimum: -mmLimit, maximum: mmLimit };
-const featureField = { type: 'integer', minimum: 1, maximum: idLimit };
+const centerField = { ...offsetField, default: 0 };
+const rotationField = { type: 'number', minimum: -360, maximum: 360, default: 0 };
+const angleField = { type: 'number', exclusiveMinimum: 0, maximum: 360 };
+const cutDepthField = { type: 'number', minimum: 0, maximum: mmLimit, default: 0,
+  description: 'Zero creates a through-all cut. A positive value is the blind depth in millimeters.' };
+const patternCountField = { type: 'integer', minimum: 2, maximum: 100,
+  description: 'Total instances, including the seed feature.' };
+const outputField = { type: 'string', enum: ['solid', 'surface'], default: 'solid' };
+const positiveId = { type: 'integer', minimum: 1, maximum: idLimit };
+const componentPath = { type: 'array', items: positiveId, minItems: 0, maxItems: 25,
+  description: 'Ordered component feature IDs from the root assembly. An empty path selects the root assembly.' };
+const instancePath = { ...componentPath, minItems: 1 };
+const geometryReference = {
+  kind: { type: 'string', enum: ['surface', 'datum_plane', 'axis', 'coordinate_system'] },
+  id: { ...positiveId, description: 'Geometry ID from creo_assembly_geometry, not the feature ID.' },
+  side: { type: 'string', enum: ['none', 'yellow', 'red'],
+    description: 'Datum plane side. Defaults to yellow for datum_plane and none for the other kinds.' },
+};
+const componentReference = { type: 'object', properties: geometryReference,
+  required: ['kind', 'id'], additionalProperties: false };
+const assemblyReference = { ...componentReference,
+  properties: { path: { ...componentPath, default: [] }, ...geometryReference } };
+const explodeNameField = { type: 'string', pattern: modelPattern,
+  description: 'Native exploded view name, 1 to 30 ASCII letters, digits or underscores, starting with a letter.' };
+const constraintField = { type: 'object', properties: {
+  type: { type: 'string', enum: ['mate', 'mate_offset', 'align', 'align_offset', 'insert', 'orient', 'csys'] },
+  assembly_reference: assemblyReference,
+  component_reference: componentReference,
+  offset_mm: { ...offsetField, default: 0, description: 'Signed Creo offset for mate_offset and align_offset.' },
+}, required: ['type', 'assembly_reference', 'component_reference'], additionalProperties: false };
+const explodeMoveField = { type: 'object', properties: {
+  path: instancePath, x_mm: centerField, y_mm: centerField, z_mm: centerField,
+}, required: ['path'], additionalProperties: false };
+const extrudeDirection = { type: 'string', enum: ['auto', '+normal', '-normal', '+z', '-z'], default: 'auto',
+  description: 'Use the sketch section_frame.normal for +normal and -normal. +z and -z require an XY-parallel sketch. Auto uses +Z on XY-parallel sketches and +normal elsewhere.' };
 const dimensionField = { type: 'integer', minimum: 0, maximum: idLimit };
+const symbolField = { type: 'string', pattern: '^[A-Za-z_][A-Za-z0-9_]{0,30}(?![\\s\\S])',
+  description: 'Exact dimension symbol from creo_inspect, such as RECT_WIDTH_5. Case-insensitive.' };
 const protocols = ['2025-11-25', '2025-06-18', '2025-03-26', '2024-11-05'];
 
-function tool(name, command, description, properties = {}, required = Object.keys(properties)) {
+function tool(name, command, description, properties = {}, required = Object.keys(properties), alternatives) {
   return { command, definition: { name, description, inputSchema: {
     type: 'object', properties, required, additionalProperties: false,
+    ...(alternatives && { allOf: alternatives.map(keys => ({ oneOf: keys.map(key => ({ required: [key] })) })) }),
   } } };
+}
+
+function sketchTool(name, command, description, properties, required = Object.keys(properties)) {
+  const entry = tool(name, command, `${description} With a plane reference, use its local U/V coordinates from creo_geometry. Otherwise use model XY.`, {
+    ...properties,
+    surface_id: { ...positiveId, description: 'Planar solid face ID from creo_geometry.' },
+    datum_plane_id: { ...positiveId, description: 'Geometry ID from creo_geometry datum_planes, not the datum feature ID.' },
+  }, required);
+  entry.definition.inputSchema.not = { required: ['surface_id', 'datum_plane_id'] };
+  return entry;
 }
 
 const tools = [
   tool('creo_status', 'status', 'Check the connection to the local Creo 2.0 M250 session.'),
-  tool('creo_new_part', 'new', 'Create a millimeter Creo part in the bridge session.', { name: nameField }),
-  tool('creo_rectangle_sketch', 'sketch', 'Create an editable rectangular sketch centered at the origin in the XY plane.',
-    { model: nameField, width_mm: sizeField, height_mm: sizeField }),
-  tool('creo_extrude', 'extrude', 'Extrude an existing sketch in the positive Z direction as a linked native feature.',
-    { model: nameField, sketch_id: featureField, depth_mm: sizeField }),
-  tool('creo_through_hole', 'hole', 'Create an editable through-all hole on the extrusion top face at model XY coordinates.',
-    { model: nameField, extrude_id: featureField, x_mm: offsetField, y_mm: offsetField, diameter_mm: sizeField }),
-  tool('creo_inspect', 'inspect', 'Read the native part features, dimensions and mass properties.', { model: nameField }),
-  tool('creo_set_dimension', 'dimension', 'Set a driving length or diameter in millimeters and regenerate the native part.',
-    { model: nameField, feature_id: featureField, dimension_id: dimensionField, value_mm: sizeField }),
+  tool('creo_new_part', 'new', 'Create a millimeter Creo solid or sheet-metal part in the bridge session.',
+    { name: nameField, part_type: { type: 'string', enum: ['solid', 'sheet_metal'], default: 'solid' } }, ['name']),
+  tool('creo_new_assembly', 'new_assembly', 'Create a native metric Creo design assembly in the bridge session.',
+    { name: nameField }, ['name']),
+  tool('creo_assembly_add_component', 'assembly_add_component',
+    'Insert an existing part or subassembly into a native assembly with an initial XYZ translation and XYZ Euler rotation. The first component can be fixed.',
+    { assembly: nameField, component: nameField,
+      translation_x_mm: { ...offsetField, default: 0 }, translation_y_mm: { ...offsetField, default: 0 },
+      translation_z_mm: { ...offsetField, default: 0 }, rotation_x_deg: rotationField,
+      rotation_y_deg: rotationField, rotation_z_deg: rotationField,
+      fixed: { type: 'boolean', default: false } }, ['assembly', 'component']),
+  sketchTool('creo_rectangle_sketch', 'sketch', 'Create a native rectangle that stays centered at the requested point as its width and height change.',
+    { model: nameField, width_mm: sizeField, height_mm: sizeField, center_x_mm: centerField, center_y_mm: centerField },
+    ['model', 'width_mm', 'height_mm']),
+  sketchTool('creo_line_sketch', 'line', 'Create an editable straight sketch from two endpoints. Returns its curve_id for a sweep.',
+    { model: nameField, start_x_mm: offsetField, start_y_mm: offsetField, end_x_mm: offsetField, end_y_mm: offsetField }),
+  sketchTool('creo_circle_sketch', 'circle', 'Create an editable native circle sketch. Returns its sketch feature ID and curve_id.',
+    { model: nameField, center_x_mm: centerField, center_y_mm: centerField, diameter_mm: sizeField }, ['model', 'diameter_mm']),
+  sketchTool('creo_arc_sketch', 'arc', 'Create an editable native open circular arc. Angles run from +X to +Y or from +U to +V. Returns its sketch feature ID and curve_id.',
+    { model: nameField, center_x_mm: centerField, center_y_mm: centerField, radius_mm: sizeField,
+      start_angle_deg: { type: 'number', minimum: -360, maximum: 360 },
+      sweep_angle_deg: { type: 'number', exclusiveMinimum: 0, exclusiveMaximum: 360 } },
+    ['model', 'radius_mm', 'start_angle_deg', 'sweep_angle_deg']),
+  tool('creo_datum_axis', 'axis', 'Create a native datum axis and return its axis_id. Offset an X-parallel axis along Y or a Y-parallel axis along X. Z axes pass through the origin.',
+    { model: nameField, direction: { type: 'string', enum: ['x', 'y', 'z'] }, offset_mm: { ...offsetField, default: 0 } },
+    ['model', 'direction']),
+  tool('creo_extrude', 'extrude', 'Create a linked native solid extrusion from a closed planar sketch, along either side of its normal.',
+    { model: nameField, sketch_id: positiveId, depth_mm: sizeField, direction: extrudeDirection }, ['model', 'sketch_id', 'depth_mm']),
+  tool('creo_extrude_cut', 'extrude_cut', 'Cut existing solid material from a closed planar sketch as a linked native extrusion. The sketch plane is the start of the cut.',
+    { model: nameField, sketch_id: positiveId, depth_mm: cutDepthField, direction: extrudeDirection }, ['model', 'sketch_id']),
+  tool('creo_revolve', 'revolve', 'Revolve an existing closed XY sketch around a coplanar datum axis as a native solid or surface. Use axis_id from creo_datum_axis or creo_geometry and keep the profile on one side of the axis.',
+    { model: nameField, sketch_id: positiveId, axis_id: positiveId, angle_deg: angleField, output: outputField },
+    ['model', 'sketch_id', 'axis_id', 'angle_deg']),
+  tool('creo_sweep', 'sweep', 'Sweep a constant circular section along one straight sketch curve, one open single-segment circular sketch arc, or one solid straight edge as a native solid or surface. Supply one curve_id or edge_id from creo_geometry.',
+    { model: nameField, curve_id: positiveId, edge_id: positiveId, diameter_mm: sizeField, output: outputField },
+    ['model', 'diameter_mm'], [['curve_id', 'edge_id']]),
+  tool('creo_fill_surface', 'fill_surface', 'Fill an existing closed planar sketch with a native planar quilt linked to the sketch.',
+    { model: nameField, sketch_id: positiveId }),
+  tool('creo_extrude_surface', 'extrude_surface', 'Extrude an existing closed XY sketch in +Z as an uncapped native quilt linked to the sketch.',
+    { model: nameField, sketch_id: positiveId, depth_mm: sizeField }),
+  tool('creo_through_hole', 'hole', 'Create an editable through-all hole on the extrusion top face at model XY coordinates. Use datum_xy on circular faces.',
+    { model: nameField, extrude_id: positiveId, x_mm: offsetField, y_mm: offsetField, diameter_mm: sizeField,
+      placement: { type: 'string', enum: ['edge_offset', 'datum_xy'], default: 'edge_offset',
+        description: 'Use datum_xy to retain the absolute XY center after plate resizing. The default retains offsets from the lower plate edges.' } },
+    ['model', 'extrude_id', 'x_mm', 'y_mm', 'diameter_mm']),
+  tool('creo_hole', 'face_hole', 'Create an editable straight Creo Hole normal into a planar solid face. Use the face U/V coordinates from creo_geometry.',
+    { model: nameField, surface_id: { ...positiveId, description: 'Planar solid face ID from creo_geometry.' },
+      center_u_mm: offsetField, center_v_mm: offsetField, diameter_mm: sizeField,
+      depth_mm: { type: 'number', minimum: 0, maximum: mmLimit, default: 0,
+        description: 'Zero creates a through-all hole. A positive value creates a blind hole with that depth in millimeters.' } },
+    ['model', 'surface_id', 'center_u_mm', 'center_v_mm', 'diameter_mm']),
+  tool('creo_slot_cut', 'slot', 'Cut a native straight slot with semicircular ends. Use creo_geometry to find a planar solid face and its coordinate frame.',
+    { model: nameField, surface_id: positiveId, center_u_mm: offsetField, center_v_mm: offsetField,
+      length_mm: { ...sizeField, description: 'Overall end-to-end length, strictly greater than width_mm.' },
+      width_mm: sizeField, angle_deg: { type: 'number', minimum: -360, maximum: 360, default: 0,
+        description: 'Rotation from the face U axis toward its V axis in degrees.' },
+      depth_mm: cutDepthField },
+    ['model', 'surface_id', 'center_u_mm', 'center_v_mm', 'length_mm', 'width_mm']),
+  tool('creo_chamfer', 'chamfer', 'Create a native equal-distance (D × D) chamfer on one solid edge. Get the edge ID from creo_geometry with include_edges enabled.',
+    { model: nameField, edge_id: positiveId, distance_mm: sizeField }),
+  tool('creo_round', 'round', 'Create a native constant-radius round on a solid edge. Get the edge ID from creo_geometry with include_edges enabled.',
+    { model: nameField, edge_id: positiveId, radius_mm: sizeField }),
+  tool('creo_circular_pattern', 'circular_pattern', 'Create a native full-circle, equally spaced pattern of a hole about a datum axis. Use the hole feature ID as the seed. Returns the pattern header feature ID.',
+    { model: nameField, seed_feature_id: positiveId, axis_id: positiveId, count: patternCountField }),
+  tool('creo_set_pattern_count', 'pattern_count', 'Change the number of instances in an existing full-circle pattern in place, preserving its header and seed IDs.',
+    { model: nameField, seed_feature_id: positiveId, count: patternCountField }),
+  tool('creo_sheet_metal_base_wall', 'sheet_base', 'Create the first flat wall of a sheet-metal part from its existing XY rectangle sketch.',
+    { model: nameField, sketch_id: positiveId, thickness_mm: sizeField }),
+  tool('creo_sheet_metal_flange', 'sheet_flange', 'Create a native full-length straight-edge flange with one bend. Get a free outer edge from the planar sheet face marked sheet_role: driving in creo_geometry.',
+    { model: nameField, edge_id: positiveId, height_mm: sizeField,
+      angle_deg: { type: 'number', exclusiveMinimum: 0, exclusiveMaximum: 180 },
+      radius_mm: { ...sizeField, description: 'Inside bend radius in millimeters.' } }),
+  tool('creo_sheet_metal_flat_pattern', 'sheet_flat', 'Create the native flat pattern after forming. Use creo_geometry to pick the broad planar base wall face to hold fixed.',
+    { model: nameField, fixed_surface_id: positiveId }),
+  tool('creo_inspect', 'inspect', 'Read native feature IDs, parent feature IDs, sketch section frames, dimension symbols, mass properties and model bounds.', { model: nameField }),
+  tool('creo_assembly_inspect', 'assembly_inspect', 'Read native assembly components, placement transforms, placed state and under-constrained state.', { assembly: nameField }),
+  tool('creo_assembly_geometry', 'assembly_geometry', 'List assembly or component face and reference geometry in the selected model’s local coordinates. Obtain nested paths from creo_assembly_bom.',
+    { assembly: nameField, component_path: { ...componentPath, default: [] },
+      include_edges: { type: 'boolean', default: false }, include_references: { type: 'boolean', default: true },
+      include_quilts: { type: 'boolean', default: false }, surface_id: positiveId }, ['assembly']),
+  tool('creo_assembly_set_constraints', 'assembly_set_constraints',
+    'Replace the full set of native placement constraints on a direct component. Use local reference geometry from creo_assembly_geometry. Mate, offset and orient use planes, Align also accepts two axes, Insert uses coaxial surfaces, and CSYS uses coordinate systems.',
+    { assembly: nameField, component_id: positiveId,
+      constraints: { type: 'array', items: constraintField, minItems: 1, maxItems: 16 } }),
+  tool('creo_assembly_get_constraints', 'assembly_get_constraints', 'Read native component constraints, reference paths and geometry IDs, sides, offsets and placement state.',
+    { assembly: nameField, component_id: positiveId }),
+  tool('creo_assembly_bom', 'assembly_bom', 'Read grouped part and subassembly quantities and the recursive component occurrence tree. Suppressed occurrences are listed with their status.',
+    { assembly: nameField }),
+  tool('creo_assembly_interference', 'assembly_interference', 'Check exact solid interference in the assembled master representation. Returns colliding part paths and overlap volumes in cubic millimeters. Touching faces do not count.',
+    { assembly: nameField }),
+  tool('creo_assembly_create_exploded_view', 'assembly_explode_create', 'Create a named Creo exploded view from ordered XYZ translations in the root assembly frame. Set replace to edit an existing view and activate to display it.',
+    { assembly: nameField, name: explodeNameField,
+      moves: { type: 'array', items: explodeMoveField, minItems: 1, maxItems: 32 },
+      replace: { type: 'boolean', default: false }, activate: { type: 'boolean', default: true } },
+    ['assembly', 'name', 'moves']),
+  tool('creo_assembly_show_exploded_view', 'assembly_explode_show', 'Display a named native exploded view.',
+    { assembly: nameField, name: explodeNameField }),
+  tool('creo_assembly_unexplode', 'assembly_unexplode', 'Restore the normal assembly display while keeping its saved exploded views.',
+    { assembly: nameField }),
+  tool('creo_assembly_exploded_views', 'assembly_explode_views', 'Read the current explode state and native named views, including their move order, vectors, and component paths.',
+    { assembly: nameField }),
+  tool('creo_geometry', 'geometry', 'List solid face IDs and geometry. Optionally include contour edges, datum planes and axes, sketch curves, or quilt surfaces.',
+    { model: nameField, include_edges: { type: 'boolean', default: false },
+      include_references: { type: 'boolean', default: false }, include_quilts: { type: 'boolean', default: false },
+      surface_id: { ...positiveId, description: 'Filter to this face ID. Enable include_quilts to find quilt faces.' } }, ['model']),
+  tool('creo_set_dimension', 'dimension', 'Set a driving dimension on the feature by ID or exact symbol and regenerate. Use value_mm for lengths, radii and diameters or value_deg for angular dimensions.',
+    { model: nameField, feature_id: positiveId, dimension_id: dimensionField, dimension_symbol: symbolField,
+      value_mm: sizeField, value_deg: angleField },
+    ['model', 'feature_id'], [['dimension_id', 'dimension_symbol'], ['value_mm', 'value_deg']]),
   tool('creo_save_part', 'save', 'Save the part in the bridge models directory and return the saved file path.', { model: nameField }),
   tool('creo_open_part', 'open', 'Open a saved bridge part. With reload enabled, reopen the saved version from disk.',
     { name: nameField, reload: { type: 'boolean', default: false } }, ['name']),
+  tool('creo_save_assembly', 'save_assembly', 'Save the native assembly and its component references in the bridge models directory.', { assembly: nameField }),
+  tool('creo_open_assembly', 'open_assembly', 'Open a saved bridge assembly. With reload enabled, reopen the saved version from disk.',
+    { assembly: nameField, reload: { type: 'boolean', default: false } }, ['assembly']),
 ];
 
 function isObject(value) {
   return value !== null && typeof value === 'object' && !Array.isArray(value);
 }
 
-function argumentsFor(definition, args) {
-  if (!isObject(args)) throw new Error('Tool arguments must be an object.');
-  const { properties, required } = definition.inputSchema;
+function checkedObject(schema, args, prefix = '') {
+  if (!isObject(args)) throw new Error(`${prefix ? prefix.slice(0, -1) : 'Tool arguments'} must be an object.`);
+  const { properties, required, allOf = [], not } = schema;
   for (const key of Object.keys(args)) {
-    if (!Object.hasOwn(properties, key)) throw new Error(`Unexpected argument: ${key}.`);
+    if (!Object.hasOwn(properties, key)) throw new Error(`Unexpected argument: ${prefix}${key}.`);
   }
-  return Object.entries(properties).map(([key, schema]) => {
+  for (const { oneOf } of allOf) {
+    const keys = oneOf.map(choice => choice.required[0]);
+    if (keys.filter(key => Object.hasOwn(args, key)).length !== 1) {
+      throw new Error(`Provide exactly one of ${keys.join(' or ')}.`);
+    }
+  }
+  if (not?.required.every(key => Object.hasOwn(args, key))) {
+    throw new Error(`Provide at most one of ${not.required.join(' or ')}.`);
+  }
+  const result = {};
+  for (const [key, field] of Object.entries(properties)) {
     if (!Object.hasOwn(args, key)) {
-      if (required.includes(key)) throw new Error(`Missing argument: ${key}.`);
-      return schema.default ? '1' : '0';
+      if (required.includes(key)) throw new Error(`Missing argument: ${prefix}${key}.`);
+      if (!Object.hasOwn(field, 'default')) continue;
     }
-    const value = args[key];
-    if (schema.type === 'string') {
-      if (typeof value !== 'string' || !new RegExp(schema.pattern).test(value) || reservedName.test(value)) {
-        throw new Error(`${key} must be a non-reserved Creo name of 1 to 30 ASCII letters, digits or underscores, starting with a letter.`);
+    result[key] = checkedValue(field, Object.hasOwn(args, key) ? args[key] : field.default, `${prefix}${key}`);
+  }
+  return result;
+}
+
+function checkedValue(schema, value, key) {
+  if (schema.type === 'object') return checkedObject(schema, value, `${key}.`);
+  if (schema.type === 'array') {
+    if (!Array.isArray(value) || value.length < schema.minItems || value.length > schema.maxItems) {
+      throw new Error(`${key} must be an array of ${schema.minItems} to ${schema.maxItems} items.`);
+    }
+    return value.map((item, index) => checkedValue(schema.items, item, `${key}[${index}]`));
+  }
+  if (schema.enum) {
+    if (!schema.enum.includes(value)) throw new Error(`${key} must be one of ${schema.enum.join(', ')}.`);
+  } else if (schema === nameField) {
+    if (typeof value !== 'string' || !new RegExp(schema.pattern).test(value) || reservedName.test(value)) {
+      throw new Error(`${key} must be a non-reserved Creo name of 1 to 30 ASCII letters, digits or underscores, starting with a letter.`);
+    }
+    return value.toLowerCase();
+  } else if (schema.type === 'string') {
+    if (typeof value !== 'string' || !new RegExp(schema.pattern).test(value)) {
+      throw new Error(`${key} must match the Creo name or symbol pattern.`);
+    }
+    if (schema === explodeNameField) return value.toLowerCase();
+  } else if (schema.type === 'boolean') {
+    if (typeof value !== 'boolean') throw new Error(`${key} must be a boolean.`);
+  } else if (!Number.isFinite(value) || (schema.type === 'integer' && !Number.isInteger(value)) ||
+      value < schema.minimum || value <= schema.exclusiveMinimum ||
+      value > schema.maximum || value >= schema.exclusiveMaximum) {
+    const minimum = schema.minimum ?? `greater than ${schema.exclusiveMinimum}`;
+    const maximum = schema.maximum ?? `less than ${schema.exclusiveMaximum}`;
+    throw new Error(`${key} must be a ${schema.type} from ${minimum} to ${maximum}.`);
+  }
+  return value;
+}
+
+function wireScalar(value) {
+  return typeof value === 'boolean' ? (value ? '1' : '0') : String(value);
+}
+
+function wirePath(path) {
+  return path.length ? path.join('/') : '-';
+}
+
+function wireReference(reference) {
+  return [reference.kind, reference.id, reference.side ?? (reference.kind === 'datum_plane' ? 'yellow' : 'none')];
+}
+
+function argumentsFor(definition, rawArgs) {
+  const args = checkedObject(definition.inputSchema, rawArgs);
+  const { name, inputSchema } = definition;
+  if (name === 'creo_assembly_set_constraints') {
+    const constraints = args.constraints.flatMap(({ type, assembly_reference, component_reference, offset_mm }, index) => {
+      if (!type.endsWith('_offset') && offset_mm !== 0) {
+        throw new Error(`constraints[${index}].offset_mm requires mate_offset or align_offset.`);
       }
-      return value.toLowerCase();
-    }
-    if (schema.type === 'boolean') {
-      if (typeof value !== 'boolean') throw new Error(`${key} must be a boolean.`);
-      return value ? '1' : '0';
-    }
-    if (!Number.isFinite(value) || (schema.type === 'integer' && !Number.isInteger(value)) ||
-        value < schema.minimum || value <= schema.exclusiveMinimum || value > schema.maximum) {
-      const minimum = schema.minimum ?? `greater than ${schema.exclusiveMinimum}`;
-      throw new Error(`${key} must be a ${schema.type} from ${minimum} to ${schema.maximum}.`);
-    }
-    return String(value);
-  });
+      if (assembly_reference.path[0] === args.component_id) {
+        throw new Error(`constraints[${index}].assembly_reference.path cannot reference the component being constrained or its children.`);
+      }
+      return [type, wirePath(assembly_reference.path), ...wireReference(assembly_reference),
+        ...wireReference(component_reference), offset_mm];
+    });
+    return [args.assembly, args.component_id, ...constraints].map(wireScalar);
+  }
+  if (name === 'creo_assembly_create_exploded_view') {
+    const moves = args.moves.flatMap(({ path, x_mm, y_mm, z_mm }, index) => {
+      if (x_mm === 0 && y_mm === 0 && z_mm === 0) throw new Error(`moves[${index}] needs a nonzero translation.`);
+      return [wirePath(path), x_mm, y_mm, z_mm];
+    });
+    return [args.assembly, args.name, args.replace, args.activate, ...moves].map(wireScalar);
+  }
+  if (name === 'creo_assembly_geometry') {
+    return [args.assembly, wirePath(args.component_path), args.include_edges, args.include_references, args.include_quilts,
+      ...(args.surface_id === undefined ? [] : [args.surface_id])].map(wireScalar);
+  }
+  const fields = Object.values(args).map(wireScalar);
+  if (name === 'creo_slot_cut' && args.length_mm <= args.width_mm) {
+    throw new Error('length_mm must be greater than width_mm.');
+  }
+  if (name === 'creo_line_sketch' &&
+      Math.hypot(args.end_x_mm - args.start_x_mm, args.end_y_mm - args.start_y_mm) <= 1e-6) {
+    throw new Error('The start and end points must be more than 0.000001 mm apart.');
+  }
+  if (name === 'creo_datum_axis' && args.direction === 'z' && args.offset_mm !== 0) {
+    throw new Error('offset_mm must be zero for a Z axis.');
+  }
+  if (name === 'creo_sweep') {
+    fields.splice(1, 0, Object.hasOwn(args, 'edge_id') ? 'edge' : 'curve');
+  }
+  if (inputSchema.not && (Object.hasOwn(args, 'surface_id') || Object.hasOwn(args, 'datum_plane_id'))) {
+    fields.splice(fields.length - 1, 0, Object.hasOwn(args, 'surface_id') ? 'surface' : 'datum');
+  }
+  if (name === 'creo_set_dimension') {
+    const model = String(args.model).toLowerCase();
+    const selector = Object.hasOwn(args, 'dimension_id') ? String(args.dimension_id) : args.dimension_symbol;
+    const unit = Object.hasOwn(args, 'value_mm') ? 'mm' : 'deg';
+    return [model, String(args.feature_id), selector, unit, String(args.value_mm ?? args.value_deg)];
+  }
+  return fields;
 }
 
 async function readyRuntime() {
@@ -91,7 +333,7 @@ async function readyRuntime() {
     if (error instanceof SyntaxError) throw new Error('The Creo bridge ready file is not valid JSON.');
     throw error;
   }
-  if (!isObject(ready) || ready.protocol !== 2 || !Number.isInteger(ready.pid) || ready.pid <= 0 || ready.pid > idLimit ||
+  if (!isObject(ready) || ready.protocol !== bridgeProtocol || !Number.isInteger(ready.pid) || ready.pid <= 0 || ready.pid > idLimit ||
       typeof ready.epoch !== 'string' || ready.epoch.length !== 32 || /[^a-f0-9]/.test(ready.epoch)) {
     throw new Error('Incompatible Creo bridge session. Start Creo using the current MCP launcher.');
   }
@@ -146,7 +388,15 @@ async function runNative(runtime, command, args, timeoutMs) {
 }
 
 async function savedPartPath(model) {
-  const pattern = new RegExp(`^${model}\\.prt(?:\\.(\\d+))?$`, 'i');
+  return savedModelPath(model, 'prt', 'part');
+}
+
+async function savedAssemblyPath(model) {
+  return savedModelPath(model, 'asm', 'assembly');
+}
+
+async function savedModelPath(model, extension, kind) {
+  const pattern = new RegExp(`^${model}\\.${extension}(?:\\.(\\d+))?$`, 'i');
   let fileName;
   let newestVersion = -2n;
   for (const entry of await readdir(models, { withFileTypes: true })) {
@@ -159,7 +409,7 @@ async function savedPartPath(model) {
       newestVersion = version;
     }
   }
-  if (!fileName) throw new Error(`Creo reported saving ${model}, but the saved part could not be found in the session models directory.`);
+  if (!fileName) throw new Error(`Creo reported saving ${model}, but the saved ${kind} could not be found in the session models directory.`);
   return join(models, fileName);
 }
 
@@ -189,6 +439,7 @@ async function callTool(params) {
     const ready = await readyRuntime();
     const response = await runNative(ready, entry.command, args, 45_000);
     if (response.ok && entry.command === 'save') response.path = await savedPartPath(args[0]);
+    if (response.ok && entry.command === 'save_assembly') response.path = await savedAssemblyPath(args[0]);
     return toolResult(response, !response.ok);
   } catch (error) {
     return toolResult({ ok: false, message: error.message }, true);
@@ -215,7 +466,7 @@ async function respond(message) {
       result = {
         protocolVersion: protocols.includes(params.protocolVersion) ? params.protocolVersion : protocols[0],
         capabilities: { tools: {} },
-        serverInfo: { name: 'creo2-m250', version: '1.0.0' },
+        serverInfo: { name: 'creo2-m250', version: '1.7.1' },
       };
       break;
     case 'ping':

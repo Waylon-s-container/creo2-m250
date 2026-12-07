@@ -10,34 +10,75 @@
 #include <stdlib.h>
 #include <string.h>
 #include <wchar.h>
+#include <ProArray.h>
+#include <ProAxis.h>
+#include <ProAsmcomp.h>
+#include <ProAsmcomppath.h>
+#include <ProContour.h>
+#include <ProCurve.h>
+#include <ProCsys.h>
 #include <ProDimension.h>
+#include <ProEdge.h>
+#include <ProExpldstate.h>
+#include <ProElement.h>
+#include <ProElemId.h>
+#include <ProFeatForm.h>
 #include <ProFeatType.h>
+#include <ProGeomitem.h>
+#include <ProGeomitemdata.h>
 #include <ProMdl.h>
 #include <ProMdlUnits.h>
 #include <ProModelitem.h>
+#include <ProNotify.h>
+#include <ProPattern.h>
+#include <ProQuilt.h>
+#include <ProRegularUnbend.h>
+#include <ProSection.h>
+#include <ProSheetmetal.h>
+#include <ProSurface.h>
 #include <ProUtil.h>
 #include <ProWindows.h>
 #include "bridge.h"
 
-#define REQUEST_SIZE 512
-#define RESPONSE_SIZE 65536
+#define REQUEST_SIZE 16384
+#define RESPONSE_SIZE 262144
+#define BRIDGE_PROTOCOL 9
+#define BRIDGE_VERSION "1.7.1"
+#define CONSTRAINT_FIELDS 9
+#define EXPLODE_MOVE_FIELDS 4
+#define REQUEST_FIELDS (3 + BRIDGE_MAX_CONSTRAINTS * CONSTRAINT_FIELDS)
 #define ERR_OUTSIDE_SESSION -10001
 #define ERR_WRONG_UNITS -10002
 #define ERR_OUTPUT_LIMIT -10003
 #define ERR_DIRTY_RELOAD -10004
 #define DEFER_RELOAD -10005
 #define ERR_DIMENSION_RECOVERY -10006
-#define ERR_NON_LENGTH_DIMENSION -10007
+#define ERR_DIMENSION_UNIT -10007
 #define ERR_STALE_REQUEST -10008
+#define ERR_AMBIGUOUS_DIMENSION -10009
+#define RELOAD_WAIT_MS 6000
 
-static ProPath session_path, model_path, queue_path, template_path, ready_path;
+static ProPath session_path, model_path, queue_path, template_path, sheet_template_path, assembly_template_path, ready_path;
 static char session_epoch[33];
 static ProName tracked_name, reload_name;
 static ProMdl tracked_model;
+static ProMdlType tracked_type = PRO_MDL_UNUSED;
+typedef struct ManagedPart {
+    ProName name;
+    ProMdl model;
+    ProMdlType type;
+    struct ManagedPart *next;
+} ManagedPart;
+static ManagedPart *managed_parts;
 static wchar_t reload_reply[PRO_PATH_SIZE];
+static ProMdl reload_model;
+static ProMdlType reload_type = PRO_MDL_UNUSED;
+static DWORD reload_started;
+static unsigned __int64 reload_deadline;
+static int reload_erase_requested;
 static UINT_PTR timer_id;
 static int busy;
-static const char *current_stage = "initialize";
+static char current_stage[PRO_PATH_SIZE * 4] = "initialize";
 static _locale_t wire_locale;
 static char response[RESPONSE_SIZE];
 static size_t response_length;
@@ -45,7 +86,7 @@ static int response_full;
 
 void BridgeSetStage(const char *stage)
 {
-    current_stage = stage;
+    strncpy_s(current_stage, sizeof(current_stage), stage, _TRUNCATE);
 }
 
 static void ReplyReset(void)
@@ -82,6 +123,40 @@ static void ReplyWideString(const wchar_t *value)
     ReplyAdd("\"");
 }
 
+static void ReplyVector(const double *vector)
+{
+    if (_finite(vector[0]) && _finite(vector[1]) && _finite(vector[2]))
+        ReplyAdd("[%.17g,%.17g,%.17g]", vector[0], vector[1], vector[2]);
+    else ReplyAdd("null");
+}
+
+static void ReplyPlaneFrame(const double *origin, const double *u_axis,
+                            const double *v_axis, const double *normal)
+{
+    ReplyAdd("\"origin_mm\":");
+    ReplyVector(origin);
+    ReplyAdd(",\"u_axis\":");
+    ReplyVector(u_axis);
+    ReplyAdd(",\"v_axis\":");
+    ReplyVector(v_axis);
+    ReplyAdd(",\"normal\":");
+    ReplyVector(normal);
+}
+
+static void ReplySketchFrame(ProFeature *feature)
+{
+    ProSection section = NULL;
+    ProMatrix location;
+
+    if (ProFeatureSectionCopy(feature, 0, &section) != PRO_TK_NO_ERROR) return;
+    if (ProSectionLocationGet(section, location) == PRO_TK_NO_ERROR) {
+        ReplyAdd(",\"section_frame\":{");
+        ReplyPlaneFrame(location[3], location[0], location[1], location[2]);
+        ReplyAdd("}");
+    }
+    ProSectionFree(&section);
+}
+
 static int JoinPath(ProPath result, const wchar_t *directory, const wchar_t *name)
 {
     return _snwprintf_s(result, PRO_PATH_SIZE, _TRUNCATE, L"%ls\\%ls", directory, name) >= 0;
@@ -101,7 +176,7 @@ static int WriteAtomic(const wchar_t *destination)
     return written;
 }
 
-static int ParseName(const char *text, ProName name)
+static int ParseIdentifier(const char *text, ProName name)
 {
     size_t index;
     size_t count = strlen(text);
@@ -112,9 +187,15 @@ static int ParseName(const char *text, ProName name)
         name[index] = (wchar_t)text[index];
     }
     name[count] = L'\0';
+    return 1;
+}
+
+static int ParseName(const char *text, ProName name)
+{
+    if (!ParseIdentifier(text, name)) return 0;
     if (!strcmp(text, "con") || !strcmp(text, "prn") || !strcmp(text, "aux") ||
-        !strcmp(text, "nul") || !strcmp(text, "mmns_part_solid")) return 0;
-    return count != 4 || (strncmp(text, "com", 3) && strncmp(text, "lpt", 3)) ||
+        !strcmp(text, "nul") || !strcmp(text, "mmns_part_solid") || !strcmp(text, "mmns_part_sheetmetal")) return 0;
+    return strlen(text) != 4 || (strncmp(text, "com", 3) && strncmp(text, "lpt", 3)) ||
            text[3] < '0' || text[3] > '9';
 }
 
@@ -129,6 +210,21 @@ static int ParseInteger(const char *text, int minimum, int *output)
     return 1;
 }
 
+static int ParseDimensionSymbol(const char *text, ProName symbol)
+{
+    size_t index, length = strlen(text);
+    if (!length || length >= PRO_NAME_SIZE) return 0;
+    for (index = 0; index < length; ++index) {
+        char character = text[index];
+        if (character != '_' && !(character >= 'A' && character <= 'Z') &&
+            !(character >= 'a' && character <= 'z') &&
+            !(index > 0 && character >= '0' && character <= '9')) return 0;
+        symbol[index] = (wchar_t)character;
+    }
+    symbol[length] = L'\0';
+    return 1;
+}
+
 static int ParseLength(const char *text, int signed_coordinate, double *output)
 {
     char *end;
@@ -139,7 +235,29 @@ static int ParseLength(const char *text, int signed_coordinate, double *output)
     return 1;
 }
 
+static int FindSavedModel(const wchar_t *name, const wchar_t *extension, ProPath selected);
+
 static int FindSavedPart(const wchar_t *name, ProPath selected)
+{
+    return FindSavedModel(name, L"prt", selected);
+}
+
+static int FindSavedAssembly(const wchar_t *name, ProPath selected)
+{
+    return FindSavedModel(name, L"asm", selected);
+}
+
+static const wchar_t *ModelExtension(ProMdlType type)
+{
+    return type == PRO_MDL_ASSEMBLY ? L"asm" : L"prt";
+}
+
+static int FindSavedTarget(const wchar_t *name, ProMdlType type, ProPath selected)
+{
+    return FindSavedModel(name, ModelExtension(type), selected);
+}
+
+static int FindSavedModel(const wchar_t *name, const wchar_t *extension, ProPath selected)
 {
     ProPath pattern, name_stem;
     WIN32_FIND_DATAW entry;
@@ -147,7 +265,7 @@ static int FindSavedPart(const wchar_t *name, ProPath selected)
     size_t stem_length;
     unsigned long latest = 0;
     int found = 0;
-    if (_snwprintf_s(name_stem, PRO_PATH_SIZE, _TRUNCATE, L"%ls.prt", name) < 0) return 0;
+    if (_snwprintf_s(name_stem, PRO_PATH_SIZE, _TRUNCATE, L"%ls.%ls", name, extension) < 0) return 0;
     stem_length = wcslen(name_stem);
     if (_snwprintf_s(pattern, PRO_PATH_SIZE, _TRUNCATE, L"%ls\\%ls*", model_path, name_stem) < 0) return 0;
     search = FindFirstFileW(pattern, &entry);
@@ -190,71 +308,354 @@ static ProError ConfirmMetric(ProMdl model)
         ? PRO_TK_NO_ERROR : ERR_WRONG_UNITS;
 }
 
-static ProError DisplayTracked(ProMdl model, const wchar_t *name)
+void BridgeRefitCurrentView(ProMdl model)
+{
+    int current, window;
+
+    if (ProWindowCurrentGet(&current) == PRO_TK_NO_ERROR && current != PRO_VALUE_UNUSED &&
+        ProMdlWindowGet(model, &window) == PRO_TK_NO_ERROR && window == current) {
+        ProWindowRefit(window);
+    }
+}
+
+static ProError DisplayPart(ProMdl model, int refit)
 {
     ProError result;
     int window;
-    result = ConfirmMetric(model);
-    if (result != PRO_TK_NO_ERROR) return result;
-    BridgeSetStage("display_part");
     result = ProMdlDisplay(model);
     if (result != PRO_TK_NO_ERROR) return result;
     if (ProMdlWindowGet(model, &window) == PRO_TK_NO_ERROR) {
         ProWindowCurrentSet(window);
         ProWindowActivate(window);
+        if (refit) ProWindowRefit(window);
     }
-    tracked_model = model;
-    wcscpy_s(tracked_name, PRO_NAME_SIZE, name);
     return PRO_TK_NO_ERROR;
 }
 
-static ProError TrackedPart(ProName name, ProMdl *model)
+static ProError DisplayTracked(ProMdl model, const wchar_t *name)
+{
+    ProError result = ConfirmMetric(model);
+    if (result != PRO_TK_NO_ERROR) return result;
+    BridgeSetStage("display_part");
+    result = DisplayPart(model, 1);
+    if (result != PRO_TK_NO_ERROR) return result;
+    tracked_model = model;
+    wcscpy_s(tracked_name, PRO_NAME_SIZE, name);
+    ProMdlTypeGet(model, &tracked_type);
+    return PRO_TK_NO_ERROR;
+}
+
+static ProError TrackedModel(ProName name, ProMdlType type, ProMdl *model)
 {
     ProError result;
-    BridgeSetStage("target_part_in_bridge_session");
-    if (!tracked_model || _wcsicmp(name, tracked_name)) return ERR_OUTSIDE_SESSION;
-    result = ProMdlInit(name, PRO_MDL_PART, model);
+    ManagedPart *managed;
+    BridgeSetStage(type == PRO_MDL_ASSEMBLY ? "target_assembly_in_bridge_session" : "target_part_in_bridge_session");
+    for (managed = managed_parts; managed != NULL; managed = managed->next) {
+        if (managed->type != type || _wcsicmp(name, managed->name)) continue;
+        *model = managed->model;
+        return ConfirmMetric(*model);
+    }
+    if (!tracked_model || tracked_type != type || _wcsicmp(name, tracked_name)) return ERR_OUTSIDE_SESSION;
+    result = ProMdlInit(name, type, model);
     if (result != PRO_TK_NO_ERROR) return result;
     if (*model != tracked_model) return ERR_OUTSIDE_SESSION;
     return ConfirmMetric(*model);
 }
 
-static ProError NewPart(ProName name)
+static ProError TrackedPart(ProName name, ProMdl *model)
 {
-    ProMdl template_part, new_part, existing;
+    return TrackedModel(name, PRO_MDL_PART, model);
+}
+
+static ProError TrackedAssembly(ProName name, ProMdl *model)
+{
+    return TrackedModel(name, PRO_MDL_ASSEMBLY, model);
+}
+
+static int IsManagedPart(ProMdl model, const wchar_t *name)
+{
+    ManagedPart *item;
+    for (item = managed_parts; item != NULL; item = item->next) {
+        if (item->model == model && !_wcsicmp(item->name, name)) return 1;
+    }
+    return 0;
+}
+
+static void ForgetManagedPart(const wchar_t *name, ProMdlType type)
+{
+    ManagedPart **entry;
+    for (entry = &managed_parts; *entry != NULL; entry = &(*entry)->next) {
+        if ((*entry)->type == type && !_wcsicmp((*entry)->name, name)) {
+            ManagedPart *item = *entry;
+            *entry = item->next;
+            free(item);
+            break;
+        }
+    }
+    if (tracked_model != NULL && tracked_type == type && !_wcsicmp(tracked_name, name)) {
+        tracked_model = NULL;
+        tracked_type = PRO_MDL_UNUSED;
+        tracked_name[0] = L'\0';
+    }
+}
+
+static ProError ManageLoadedModel(ManagedPart *entry, ProError result, ProMdl model,
+                                 const wchar_t *name, ProMdlType type)
+{
+    if (result != PRO_TK_NO_ERROR) {
+        free(entry);
+        return result;
+    }
+    ForgetManagedPart(name, type);
+    wcscpy_s(entry->name, PRO_NAME_SIZE, name);
+    entry->model = model;
+    entry->type = type;
+    entry->next = managed_parts;
+    managed_parts = entry;
+    return PRO_TK_NO_ERROR;
+}
+
+static ProError ManagePart(ManagedPart *entry, ProError result, ProMdl model,
+                           const wchar_t *name, ProMdlType type)
+{
+    result = ManageLoadedModel(entry, result, model, name, type);
+    return result == PRO_TK_NO_ERROR ? DisplayTracked(model, name) : result;
+}
+
+static ProError CheckModelOrigin(ProMdl model)
+{
+    ProMdldata source;
+    size_t length;
+    ProError result = ProMdlDataGet(model, &source);
+    if (result != PRO_TK_NO_ERROR) return result;
+    length = wcslen(source.path);
+    while (length > 3 && (source.path[length - 1] == L'\\' || source.path[length - 1] == L'/'))
+        source.path[--length] = L'\0';
+    if (!_wcsicmp(source.path, model_path)) return PRO_TK_NO_ERROR;
+    if (wcslen(source.path) > wcslen(model_path) &&
+        !_wcsnicmp(source.path, model_path, wcslen(model_path)) &&
+        (source.path[wcslen(model_path)] == L'\\' || source.path[wcslen(model_path)] == L'/'))
+        return PRO_TK_NO_ERROR;
+    return ERR_OUTSIDE_SESSION;
+}
+
+static ProError LoadComponentModel(ProName name, ProMdl *model)
+{
+    ProPath path;
+    ProMdlType type;
+    ProError result;
+    ManagedPart *entry = NULL;
+    if (model == NULL) return PRO_TK_BAD_INPUTS;
+    if (tracked_model != NULL && !_wcsicmp(name, tracked_name) &&
+        (tracked_type == PRO_MDL_PART || tracked_type == PRO_MDL_ASSEMBLY)) {
+        *model = tracked_model;
+        return ConfirmMetric(*model);
+    }
+    result = ProMdlInit(name, PRO_MDL_PART, model);
+    if (result == PRO_TK_NO_ERROR) {
+        result = CheckModelOrigin(*model);
+        if (result != PRO_TK_NO_ERROR) return result;
+        return ConfirmMetric(*model);
+    }
+    result = ProMdlInit(name, PRO_MDL_ASSEMBLY, model);
+    if (result == PRO_TK_NO_ERROR) {
+        result = CheckModelOrigin(*model);
+        if (result != PRO_TK_NO_ERROR) return result;
+        return ConfirmMetric(*model);
+    }
+    if (FindSavedModel(name, L"prt", path)) type = PRO_MDL_PART;
+    else if (FindSavedModel(name, L"asm", path)) type = PRO_MDL_ASSEMBLY;
+    else return PRO_TK_E_NOT_FOUND;
+    entry = (ManagedPart *)malloc(sizeof(*entry));
+    if (entry == NULL) return PRO_TK_OUT_OF_MEMORY;
+    BridgeSetStage(type == PRO_MDL_ASSEMBLY ? "load_saved_component_assembly" : "load_saved_component_part");
+    result = ProMdlLoad(path, type, PRO_B_FALSE, model);
+    if (result != PRO_TK_NO_ERROR) {
+        free(entry);
+        return result;
+    }
+    result = ConfirmMetric(*model);
+    if (result != PRO_TK_NO_ERROR) {
+        free(entry);
+        return result;
+    }
+    return ManageLoadedModel(entry, PRO_TK_NO_ERROR, *model, name, type);
+}
+
+static void ForgetEditedModel(const wchar_t *name, const wchar_t *extension)
+{
+    if (!_wcsicmp(extension, L"prt")) ForgetManagedPart(name, PRO_MDL_PART);
+    else if (!_wcsicmp(extension, L"asm")) ForgetManagedPart(name, PRO_MDL_ASSEMBLY);
+}
+
+static ProError PartErased(ProMdldata *erased)
+{
+    if (erased != NULL) ForgetEditedModel(erased->name, erased->type);
+    return PRO_TK_NO_ERROR;
+}
+
+static ProError PartRenamed(ProModel *before, ProModel *after)
+{
+    (void)after;
+    if (before != NULL) ForgetEditedModel(before->name, before->type);
+    return PRO_TK_NO_ERROR;
+}
+
+static ProError NewPart(ProName name, int sheet_metal)
+{
+    ProMdl template_part, new_part = NULL, existing;
+    ProMdlsubtype subtype;
     ProPath existing_path, previous_directory;
     ProError result;
+    ManagedPart *entry;
+    int changed;
     BridgeSetStage("new_part_name_available");
     if (FindSavedPart(name, existing_path) || ProMdlInit(name, PRO_MDL_PART, &existing) == PRO_TK_NO_ERROR)
         return PRO_TK_E_FOUND;
-    BridgeSetStage("load_m250_metric_template");
-    result = ProMdlLoad(template_path, PRO_MDL_PART, PRO_B_FALSE, &template_part);
+    BridgeSetStage(sheet_metal ? "load_m250_metric_sheet_metal_template" : "load_m250_metric_template");
+    if (sheet_metal && !sheet_template_path[0]) return PRO_TK_E_NOT_FOUND;
+    result = ProMdlLoad(sheet_metal ? sheet_template_path : template_path, PRO_MDL_PART, PRO_B_FALSE, &template_part);
     if (result != PRO_TK_NO_ERROR) return result;
+    if (sheet_metal) {
+        result = ProMdlSubtypeGet(template_part, &subtype);
+        if (result != PRO_TK_NO_ERROR) return result;
+        if (subtype != PROMDLSTYPE_PART_SHEETMETAL) return PRO_TK_BAD_CONTEXT;
+    }
     BridgeSetStage("select_part_creation_directory");
     result = ProDirectoryCurrentGet(previous_directory);
     if (result != PRO_TK_NO_ERROR) return result;
-    if (_wcsicmp(previous_directory, model_path)) {
+    changed = _wcsicmp(previous_directory, model_path) != 0;
+    entry = (ManagedPart *)malloc(sizeof(*entry));
+    if (entry == NULL) return PRO_TK_OUT_OF_MEMORY;
+    if (changed) {
         result = ProDirectoryChange(model_path);
-        if (result != PRO_TK_NO_ERROR) return result;
+        if (result != PRO_TK_NO_ERROR) {
+            free(entry);
+            return result;
+        }
     }
     BridgeSetStage("copy_metric_template");
     result = ProMdlCopy(template_part, name, &new_part);
-    if (_wcsicmp(previous_directory, model_path)) ProDirectoryChange(previous_directory);
-    if (result != PRO_TK_NO_ERROR) return result;
-    return DisplayTracked(new_part, name);
+    if (changed) ProDirectoryChange(previous_directory);
+    return ManagePart(entry, result, new_part, name, PRO_MDL_PART);
 }
 
-static ProError OpenPart(ProName name, int reload)
+static ProError NewAssembly(ProName name)
+{
+    ProMdl template_assembly, new_assembly = NULL, existing;
+    ProPath existing_path, previous_directory;
+    ProError result;
+    ManagedPart *entry;
+    int changed;
+    BridgeSetStage("new_assembly_name_available");
+    if (!assembly_template_path[0] || FindSavedAssembly(name, existing_path) ||
+        ProMdlInit(name, PRO_MDL_ASSEMBLY, &existing) == PRO_TK_NO_ERROR)
+        return !assembly_template_path[0] ? PRO_TK_E_NOT_FOUND : PRO_TK_E_FOUND;
+    BridgeSetStage("load_m250_metric_assembly_template");
+    result = ProMdlLoad(assembly_template_path, PRO_MDL_ASSEMBLY, PRO_B_FALSE, &template_assembly);
+    if (result != PRO_TK_NO_ERROR) return result;
+    result = ProDirectoryCurrentGet(previous_directory);
+    if (result != PRO_TK_NO_ERROR) return result;
+    changed = _wcsicmp(previous_directory, model_path) != 0;
+    entry = (ManagedPart *)malloc(sizeof(*entry));
+    if (entry == NULL) return PRO_TK_OUT_OF_MEMORY;
+    if (changed) {
+        result = ProDirectoryChange(model_path);
+        if (result != PRO_TK_NO_ERROR) {
+            free(entry);
+            return result;
+        }
+    }
+    BridgeSetStage("copy_metric_assembly_template");
+    result = ProMdlCopy(template_assembly, name, &new_assembly);
+    if (changed) ProDirectoryChange(previous_directory);
+    return ManagePart(entry, result, new_assembly, name, PRO_MDL_ASSEMBLY);
+}
+
+static ProError CheckCleanPart(ProMdl model)
+{
+    ProBoolean modified;
+    ProError result = ProMdlModificationVerify(model, &modified);
+    if (result != PRO_TK_NO_ERROR) return result;
+    return modified ? ERR_DIRTY_RELOAD : PRO_TK_NO_ERROR;
+}
+
+static ProError IsCurrentPart(ProMdl model, int *is_current)
+{
+    ProMdl current;
+    ProError result;
+    int model_window, current_window;
+
+    *is_current = 0;
+    result = ProMdlCurrentGet(&current);
+    if (result == PRO_TK_NO_ERROR && current == model) {
+        *is_current = 1;
+        return PRO_TK_NO_ERROR;
+    }
+    if (result != PRO_TK_NO_ERROR && result != PRO_TK_BAD_CONTEXT) return result;
+
+    result = ProMdlWindowGet(model, &model_window);
+    if (result == PRO_TK_E_NOT_FOUND) return PRO_TK_NO_ERROR;
+    if (result != PRO_TK_NO_ERROR) return result;
+    result = ProWindowCurrentGet(&current_window);
+    if (result == PRO_TK_NO_ERROR) *is_current = model_window == current_window;
+    return result;
+}
+
+static ProError SwitchForReload(ProMdl target, ProMdlType type)
+{
+    ProMdl reference;
+    ProError result;
+
+    BridgeSetStage(type == PRO_MDL_ASSEMBLY ?
+        "load_metric_assembly_template_to_switch_away_from_saved_model" :
+        "load_metric_template_to_switch_away_from_saved_part");
+    result = ProMdlLoad(type == PRO_MDL_ASSEMBLY ? assembly_template_path : template_path,
+                        type, PRO_B_FALSE, &reference);
+    if (result != PRO_TK_NO_ERROR) return result;
+    BridgeSetStage("switch_away_from_saved_part_before_reload");
+    if (reference == target) return PRO_TK_BAD_CONTEXT;
+    return DisplayPart(reference, 0);
+}
+
+static ProError BeginReload(ProName name, ProMdlType type, ProMdl model)
+{
+    ProError result;
+    int is_current;
+
+    BridgeSetStage("ensure_saved_before_reload");
+    result = CheckCleanPart(model);
+    if (result != PRO_TK_NO_ERROR) return result;
+
+    BridgeSetStage("identify_the_current_part_before_reload");
+    result = IsCurrentPart(model, &is_current);
+    if (result != PRO_TK_NO_ERROR) return result;
+    if (is_current) {
+        result = SwitchForReload(model, type);
+        if (result != PRO_TK_NO_ERROR) return result;
+    }
+
+    reload_erase_requested = 0;
+    reload_started = GetTickCount();
+    reload_model = model;
+    reload_type = type;
+    wcscpy_s(reload_name, PRO_NAME_SIZE, name);
+    return DEFER_RELOAD;
+}
+
+static ProError OpenModel(ProName name, ProMdlType type, int reload)
 {
     ProPath path;
     ProMdldata source;
-    ProMdl model;
+    ProMdl model = NULL;
     ProError result;
-    ProBoolean modified;
-    BridgeSetStage("find_saved_part_in_session_models");
-    if (!FindSavedPart(name, path)) return PRO_TK_E_NOT_FOUND;
-    if (ProMdlInit(name, PRO_MDL_PART, &model) == PRO_TK_NO_ERROR) {
-        if (model != tracked_model || _wcsicmp(name, tracked_name)) {
+    ManagedPart *entry;
+    BridgeSetStage(type == PRO_MDL_ASSEMBLY ? "find_saved_assembly_in_session_models" :
+        "find_saved_part_in_session_models");
+    if (!FindSavedTarget(name, type, path)) return PRO_TK_E_NOT_FOUND;
+    if (ProMdlInit(name, type, &model) == PRO_TK_NO_ERROR) {
+        int managed = IsManagedPart(model, name);
+        if ((model != tracked_model || _wcsicmp(name, tracked_name)) && !managed) {
             size_t length;
             BridgeSetStage("check_loaded_part_origin");
             result = ProMdlDataGet(model, &source);
@@ -264,23 +665,27 @@ static ProError OpenPart(ProName name, int reload)
                 source.path[--length] = L'\0';
             if (_wcsicmp(source.path, model_path)) return ERR_OUTSIDE_SESSION;
         }
-        if (!reload) return DisplayTracked(model, name);
-        BridgeSetStage("ensure_saved_before_reload");
-        result = ProMdlModificationVerify(model, &modified);
-        if (result != PRO_TK_NO_ERROR) return result;
-        if (modified) return ERR_DIRTY_RELOAD;
-        BridgeSetStage("erase_before_reload");
-        result = ProMdlErase(model);
-        if (result != PRO_TK_NO_ERROR) return result;
-        tracked_model = NULL;
-        tracked_name[0] = L'\0';
-        wcscpy_s(reload_name, PRO_NAME_SIZE, name);
-        return DEFER_RELOAD;
+        if (reload) return BeginReload(name, type, model);
+        if (managed) return DisplayTracked(model, name);
+        entry = (ManagedPart *)malloc(sizeof(*entry));
+        if (entry == NULL) return PRO_TK_OUT_OF_MEMORY;
+        return ManagePart(entry, PRO_TK_NO_ERROR, model, name, type);
     }
-    BridgeSetStage("load_saved_native_part");
-    result = ProMdlLoad(path, PRO_MDL_PART, PRO_B_FALSE, &model);
-    if (result != PRO_TK_NO_ERROR) return result;
-    return DisplayTracked(model, name);
+    BridgeSetStage(type == PRO_MDL_ASSEMBLY ? "load_saved_native_assembly" : "load_saved_native_part");
+    entry = (ManagedPart *)malloc(sizeof(*entry));
+    if (entry == NULL) return PRO_TK_OUT_OF_MEMORY;
+    result = ProMdlLoad(path, type, PRO_B_FALSE, &model);
+    return ManagePart(entry, result, model, name, type);
+}
+
+static ProError OpenPart(ProName name, int reload)
+{
+    return OpenModel(name, PRO_MDL_PART, reload);
+}
+
+static ProError OpenAssembly(ProName name, int reload)
+{
+    return OpenModel(name, PRO_MDL_ASSEMBLY, reload);
 }
 
 static ProError SavePart(ProMdl model)
@@ -302,20 +707,79 @@ static ProError SavePart(ProMdl model)
     return result;
 }
 
-static const char *FeatureType(int type)
+static ProError SaveModel(ProMdl model, ProMdlType type)
 {
+    ProPath original;
+    ProError result;
+    int changed;
+    result = ProDirectoryCurrentGet(original);
+    if (result != PRO_TK_NO_ERROR) return result;
+    changed = _wcsicmp(original, model_path) != 0;
+    if (changed) {
+        result = ProDirectoryChange(model_path);
+        if (result != PRO_TK_NO_ERROR) return result;
+    }
+    BridgeSetStage(type == PRO_MDL_ASSEMBLY ? "save_native_assembly" : "save_native_part");
+    result = ProMdlSave(model);
+    if (changed) ProDirectoryChange(original);
+    return result;
+}
+
+static int FeatureInteger(ProFeature *feature, ProElemId id)
+{
+    ProElement tree = NULL, element;
+    ProElempath path = NULL;
+    ProElempathItem item;
+    int value = -1;
+    item.type = PRO_ELEM_PATH_ITEM_TYPE_ID;
+    item.path_item.elem_id = id;
+    if (ProFeatureElemtreeExtract(feature, NULL, PRO_FEAT_EXTRACT_NO_OPTS, &tree) == PRO_TK_NO_ERROR &&
+        ProElempathAlloc(&path) == PRO_TK_NO_ERROR &&
+        ProElempathDataSet(path, &item, 1) == PRO_TK_NO_ERROR &&
+        ProElemtreeElementGet(tree, path, &element) == PRO_TK_NO_ERROR &&
+        ProElementIntegerGet(element, NULL, &value) != PRO_TK_NO_ERROR) value = -1;
+    if (path != NULL) ProElempathFree(&path);
+    if (tree != NULL) ProFeatureElemtreeFree(feature, tree);
+    return value;
+}
+
+static const char *FeatureType(ProFeature *feature, int type)
+{
+    if (type == PRO_FEAT_COMPONENT) return "component";
     if (type == PRO_FEAT_CURVE) return "sketch";
-    if (type == PRO_FEAT_PROTRUSION || type == PRO_FEAT_FIRST_FEAT) return "extrusion";
+    if (type == PRO_FEAT_PROTRUSION || type == PRO_FEAT_FIRST_FEAT || type == PRO_FEAT_DATUM_SURF) {
+        int form;
+        if (type == PRO_FEAT_DATUM_SURF &&
+            FeatureInteger(feature, PRO_E_IS_UNATTACHED_WALL) == PRO_B_TRUE) return "sheet_metal_wall";
+        form = FeatureInteger(feature, PRO_E_FEATURE_FORM);
+        if (form == PRO_REVOLVE) return type == PRO_FEAT_DATUM_SURF ? "revolved_surface" : "revolve";
+        if (form == PRO_SWEEP) return type == PRO_FEAT_DATUM_SURF ? "swept_surface" : "sweep";
+        if (type != PRO_FEAT_DATUM_SURF) return "extrusion";
+        if (form == PRO_FLAT) return "fill_surface";
+        if (form == PRO_EXTRUDE) return "extruded_surface";
+    }
     if (type == PRO_FEAT_HOLE) return "hole";
+    if (type == PRO_FEAT_CUT) return "cut";
     if (type == PRO_FEAT_DATUM) return "datum_plane";
+    if (type == PRO_FEAT_DATUM_AXIS) return "datum_axis";
+    if (type == PRO_FEAT_CHAMFER) return "chamfer";
+    if (type == PRO_FEAT_ROUND) return "round";
+    if (type == PRO_FEAT_PATTERN_HEAD) return "pattern";
+    if (type == PRO_FEAT_WALL) return "sheet_metal_wall";
+    if (type == PRO_FEAT_FLAT_PAT || (type == PRO_FEAT_UNBEND &&
+        FeatureInteger(feature, PRO_E_SMT_UNBEND_TYPE) == PRO_SMT_FLAT_PATTERN)) return "sheet_metal_flat_pattern";
     return "other";
 }
 
-static int IsLengthDimension(ProDimension *dimension)
+enum DimensionUnit { DIM_UNIT_UNKNOWN, DIM_UNIT_MM, DIM_UNIT_DEG };
+
+static enum DimensionUnit NativeDimensionUnit(ProDimension *dimension)
 {
     ProDimensiontype type;
-    if (ProDimensionTypeGet(dimension, &type) != PRO_TK_NO_ERROR) return 0;
-    return type == PRODIMTYPE_LINEAR || type == PRODIMTYPE_RADIUS || type == PRODIMTYPE_DIAMETER;
+    if (ProDimensionTypeGet(dimension, &type) != PRO_TK_NO_ERROR) return DIM_UNIT_UNKNOWN;
+    if (type == PRODIMTYPE_LINEAR || type == PRODIMTYPE_RADIUS || type == PRODIMTYPE_DIAMETER) return DIM_UNIT_MM;
+    if (type == PRODIMTYPE_ANGLE) return DIM_UNIT_DEG;
+    return DIM_UNIT_UNKNOWN;
 }
 
 static ProError ListDimension(ProDimension *dimension, ProError status, ProAppData data)
@@ -323,22 +787,46 @@ static ProError ListDimension(ProDimension *dimension, ProError status, ProAppDa
     int *count = (int *)data;
     ProName symbol = L"";
     ProBoolean driving = PRO_B_FALSE;
+    enum DimensionUnit unit;
     double value;
     if (status != PRO_TK_NO_ERROR) return status;
     if (ProDimensionValueGet(dimension, &value) != PRO_TK_NO_ERROR || !_finite(value)) return PRO_TK_NO_ERROR;
     ProDimensionSymbolGet(dimension, symbol);
     ProDimensionIsDriving(dimension, &driving);
+    unit = NativeDimensionUnit(dimension);
     ReplyAdd("%s{\"id\":%d,\"symbol\":", (*count)++ ? "," : "", dimension->id);
     ReplyWideString(symbol);
-    ReplyAdd(",\"value\":%.17g,\"length_mm\":%s,\"driving\":%s}", value,
-             IsLengthDimension(dimension) ? "true" : "false", driving ? "true" : "false");
+    ReplyAdd(",\"value\":%.17g,\"unit\":%s,\"length_mm\":%s,\"driving\":%s}", value,
+             unit == DIM_UNIT_MM ? "\"mm\"" : unit == DIM_UNIT_DEG ? "\"deg\"" : "null",
+             unit == DIM_UNIT_MM ? "true" : "false", driving ? "true" : "false");
     return response_full ? ERR_OUTPUT_LIMIT : PRO_TK_NO_ERROR;
+}
+
+static void ReplyFeaturePattern(ProFeature *feature)
+{
+    ProPatternStatus role;
+    ProPattern pattern;
+    ProFeature header, seed;
+    int count, pattern_id;
+
+    if (ProFeaturePatternStatusGet(feature, &role) != PRO_TK_NO_ERROR ||
+        (role != PRO_PATTERN_HEADER && role != PRO_PATTERN_LEADER && role != PRO_PATTERN_MEMBER) ||
+        ProFeaturePatternGet(feature, PRO_FEAT_PATTERN, &pattern) != PRO_TK_NO_ERROR ||
+        ProPatternHeaderGet(&pattern, &header) != PRO_TK_NO_ERROR ||
+        ProPatternLeaderGet(&pattern, &seed) != PRO_TK_NO_ERROR) return;
+    ReplyAdd(",\"pattern_role\":\"%s\",\"pattern_id\":%d,\"seed_feature_id\":%d",
+             role == PRO_PATTERN_HEADER ? "header" : role == PRO_PATTERN_LEADER ? "seed" : "member",
+             header.id, seed.id);
+    if (role == PRO_PATTERN_HEADER &&
+        BridgeCircularPatternGetCount((ProSolid)feature->owner, seed.id, &count, &pattern_id) == PRO_TK_NO_ERROR &&
+        pattern_id == header.id) ReplyAdd(",\"pattern_count\":%d", count);
 }
 
 static ProError ListFeature(ProFeature *feature, ProError status, ProAppData data)
 {
     int *count = (int *)data;
-    int dimensions = 0;
+    int dimensions = 0, parent_count = 0, index;
+    int *parents = NULL;
     ProFeattype type;
     ProFeatStatus feature_status;
     ProName name = L"";
@@ -347,8 +835,17 @@ static ProError ListFeature(ProFeature *feature, ProError status, ProAppData dat
     if (ProFeatureStatusGet(feature, &feature_status) != PRO_TK_NO_ERROR) return PRO_TK_NO_ERROR;
     ProModelitemNameGet(feature, name);
     ReplyAdd("%s{\"id\":%d,\"type\":\"%s\",\"type_code\":%d,\"status\":%d,\"name\":",
-             (*count)++ ? "," : "", feature->id, FeatureType(type), (int)type, (int)feature_status);
+             (*count)++ ? "," : "", feature->id, FeatureType(feature, type), (int)type, (int)feature_status);
     ReplyWideString(name);
+    ReplyFeaturePattern(feature);
+    if (type == PRO_FEAT_CURVE && feature_status == PRO_FEAT_ACTIVE) ReplySketchFrame(feature);
+    ReplyAdd(",\"parent_ids\":");
+    if (ProFeatureParentsGet(feature, &parents, &parent_count) == PRO_TK_NO_ERROR) {
+        ReplyAdd("[");
+        for (index = 0; index < parent_count; ++index) ReplyAdd("%s%d", index ? "," : "", parents[index]);
+        ReplyAdd("]");
+    } else ReplyAdd("null");
+    if (parents) ProArrayFree((ProArray *)&parents);
     ReplyAdd(",\"dimensions\":[");
     status = ProFeatureDimensionVisit(feature, ListDimension, NULL, &dimensions);
     ReplyAdd("]}");
@@ -360,8 +857,18 @@ static ProError InspectPart(ProMdl model)
     int count = 0;
     ProError result;
     ProMassProperty mass;
+    Pro3dPnt bounds[2];
     ProBoolean modified;
+    ProMdlsubtype subtype;
     BridgeSetStage("inspect_native_feature_tree");
+    if (ProMdlSubtypeGet(model, &subtype) == PRO_TK_NO_ERROR && subtype == PROMDLSTYPE_PART_SHEETMETAL) {
+        ProDimension thickness;
+        double value;
+        ReplyAdd(",\"part_type\":\"sheet_metal\",\"thickness_mm\":");
+        if (ProSmtPartThicknessGet((ProPart)model, &thickness) == PRO_TK_NO_ERROR &&
+            ProDimensionValueGet(&thickness, &value) == PRO_TK_NO_ERROR && _finite(value)) ReplyAdd("%.17g", value);
+        else ReplyAdd("null");
+    } else ReplyAdd(",\"part_type\":\"solid\"");
     if (ProMdlModificationVerify(model, &modified) == PRO_TK_NO_ERROR)
         ReplyAdd(",\"modified\":%s", modified ? "true" : "false");
     ReplyAdd(",\"features\":[");
@@ -369,26 +876,419 @@ static ProError InspectPart(ProMdl model)
     if (result != PRO_TK_NO_ERROR && result != PRO_TK_E_NOT_FOUND) return result;
     ReplyAdd("]");
     result = ProSolidMassPropertyGet((ProSolid)model, NULL, &mass);
-    if (result == PRO_TK_NO_ERROR && _finite(mass.volume) && _finite(mass.center_of_gravity[0]) &&
-        _finite(mass.center_of_gravity[1]) && _finite(mass.center_of_gravity[2])) {
-        ReplyAdd(",\"volume_mm3\":%.17g,\"centroid_mm\":[%.17g,%.17g,%.17g]", mass.volume,
-                 mass.center_of_gravity[0], mass.center_of_gravity[1], mass.center_of_gravity[2]);
+    if (result == PRO_TK_NO_ERROR && _finite(mass.volume)) {
+        ReplyAdd(",\"volume_mm3\":%.17g,\"centroid_mm\":", mass.volume);
+        ReplyVector(mass.center_of_gravity);
     } else ReplyAdd(",\"volume_mm3\":null,\"centroid_mm\":null");
+    ReplyAdd(",\"bounds_mm\":");
+    if (ProSolidOutlineGet((ProSolid)model, bounds) == PRO_TK_NO_ERROR) {
+        ReplyAdd("{\"min\":");
+        ReplyVector(bounds[0]);
+        ReplyAdd(",\"max\":");
+        ReplyVector(bounds[1]);
+        ReplyAdd("}");
+    } else ReplyAdd("null");
+    return PRO_TK_NO_ERROR;
+}
+
+struct ContourListing {
+    ProSurface surface;
+    int count;
+};
+
+static void ReplyCircularCurve(ProGeomitemdata *geometry)
+{
+    ProCurvedata *curve;
+    ProEnttype type;
+    const double *center;
+    double radius;
+
+    if (geometry == NULL || geometry->data.p_curve_data == NULL) return;
+    curve = geometry->data.p_curve_data;
+    if (ProCurvedataTypeGet(curve, &type) != PRO_TK_NO_ERROR) return;
+    if (type == PRO_ENT_ARC) {
+        center = curve->arc.origin;
+        radius = curve->arc.radius;
+    } else if (type == PRO_ENT_CIRCLE) {
+        center = curve->circle.center;
+        radius = curve->circle.radius;
+    } else return;
+    if (!_finite(radius) || radius <= 0.0) return;
+    ReplyAdd(",\"radius_mm\":%.17g,\"center_mm\":", radius);
+    ReplyVector(center);
+}
+
+static ProError ListEdge(ProEdge edge, ProError status, ProAppData data)
+{
+    int *count = (int *)data;
+    int id;
+    ProEnttype type = (ProEnttype)0;
+    ProGeomitemdata *geometry = NULL;
+    ProPoint3d start, end;
+    double length;
+    const char *label = "other";
+    if (status != PRO_TK_NO_ERROR) return status;
+    status = ProEdgeIdGet(edge, &id);
+    if (status != PRO_TK_NO_ERROR) return status;
+    if (ProEdgeTypeGet(edge, &type) == PRO_TK_NO_ERROR) {
+        if (type == PRO_ENT_LINE) label = "line";
+        if (type == PRO_ENT_ARC) label = "arc";
+        if (type == PRO_ENT_CIRCLE) label = "circle";
+    }
+    ReplyAdd("%s{\"id\":%d,\"type\":\"%s\",\"length_mm\":", (*count)++ ? "," : "", id, label);
+    if (ProEdgeLengthEval(edge, &length) == PRO_TK_NO_ERROR && _finite(length)) ReplyAdd("%.17g", length);
+    else ReplyAdd("null");
+    ReplyAdd(",\"start_mm\":");
+    if (ProEdgeXyzdataEval(edge, 0.0, start, NULL, NULL, NULL) == PRO_TK_NO_ERROR) ReplyVector(start);
+    else ReplyAdd("null");
+    ReplyAdd(",\"end_mm\":");
+    if (ProEdgeXyzdataEval(edge, 1.0, end, NULL, NULL, NULL) == PRO_TK_NO_ERROR) ReplyVector(end);
+    else ReplyAdd("null");
+    if ((type == PRO_ENT_ARC || type == PRO_ENT_CIRCLE) && ProEdgeDataGet(edge, &geometry) == PRO_TK_NO_ERROR)
+        ReplyCircularCurve(geometry);
+    if (geometry != NULL) ProGeomitemdataFree(&geometry);
+    ReplyAdd("}");
+    return response_full ? ERR_OUTPUT_LIMIT : PRO_TK_NO_ERROR;
+}
+
+static ProError ListContour(ProContour contour, ProError status, ProAppData data)
+{
+    struct ContourListing *listing = (struct ContourListing *)data;
+    ProContourTraversal traversal;
+    int edge_count = 0;
+    if (status != PRO_TK_NO_ERROR) return status;
+    status = ProContourTraversalGet(contour, &traversal);
+    if (status != PRO_TK_NO_ERROR) return status;
+    ReplyAdd("%s{\"outer\":%s,\"edges\":[", listing->count++ ? "," : "",
+             traversal == PRO_CONTOUR_TRAV_EXTERNAL ? "true" : "false");
+    status = ProContourEdgeVisit(listing->surface, contour, ListEdge, NULL, &edge_count);
+    ReplyAdd("]}");
+    return status == PRO_TK_E_NOT_FOUND ? PRO_TK_NO_ERROR : status;
+}
+
+struct SurfaceListing {
+    ProSolid solid;
+    int target_id;
+    int include_edges;
+    int count;
+    int sheet_metal;
+    int solid_faces;
+};
+
+static void ReplyGeometryOwner(ProGeomitem *item)
+{
+    ProFeature feature;
+    if (item != NULL && ProGeomitemFeatureGet(item, &feature) == PRO_TK_NO_ERROR) ReplyAdd("%d", feature.id);
+    else ReplyAdd("null");
+}
+
+static ProError ListSurface(ProSurface surface, ProError status, ProAppData data)
+{
+    struct SurfaceListing *listing = (struct SurfaceListing *)data;
+    ProGeomitem item;
+    ProGeomitemdata *geometry = NULL;
+    ProSurfacedata *surface_data;
+    double area;
+    int id;
+    const char *label = "other";
+    if (status != PRO_TK_NO_ERROR) return status;
+    status = ProSurfaceIdGet(surface, &id);
+    if (status != PRO_TK_NO_ERROR) return status;
+    if (listing->target_id && id != listing->target_id) return PRO_TK_NO_ERROR;
+    status = ProSurfaceDataGet(surface, &geometry);
+    if (status != PRO_TK_NO_ERROR) return status;
+    if (geometry == NULL || geometry->data.p_surface_data == NULL) {
+        if (geometry != NULL) ProGeomitemdataFree(&geometry);
+        return PRO_TK_GENERAL_ERROR;
+    }
+    surface_data = geometry->data.p_surface_data;
+    if (surface_data->type == PRO_SRF_PLANE) label = "plane";
+    if (surface_data->type == PRO_SRF_CYL) label = "cylinder";
+    ReplyAdd("%s{\"id\":%d,\"type\":\"%s\",\"type_code\":%d,\"feature_id\":", listing->count++ ? "," : "",
+             id, label, (int)surface_data->type);
+    ReplyGeometryOwner(ProSurfaceToGeomitem(listing->solid, surface, &item) == PRO_TK_NO_ERROR ? &item : NULL);
+    if (listing->sheet_metal) {
+        ProSmtSurfType sheet_type;
+        if (ProSmtSurfaceTypeGet((ProPart)listing->solid, surface, &sheet_type) == PRO_TK_NO_ERROR) {
+            if (sheet_type == PRO_SMT_SURF_FACE) ReplyAdd(",\"sheet_role\":\"driving\"");
+            if (sheet_type == PRO_SMT_SURF_OFFSET) ReplyAdd(",\"sheet_role\":\"offset\"");
+            if (sheet_type == PRO_SMT_SURF_SIDE) ReplyAdd(",\"sheet_role\":\"thickness_edge\"");
+        }
+    }
+    ReplyAdd(",\"area_mm2\":");
+    if (ProSurfaceAreaEval(surface, &area) == PRO_TK_NO_ERROR && _finite(area)) ReplyAdd("%.17g", area);
+    else ReplyAdd("null");
+    if (surface_data->type == PRO_SRF_PLANE) {
+        ProPlanedata *plane = &surface_data->srf_shape.plane;
+        ProUvParam uv = {0.0, 0.0};
+        ProVector outward;
+        ReplyAdd(",");
+        ReplyPlaneFrame(plane->origin, plane->e1, plane->e2, plane->e3);
+        if (listing->solid_faces && ProSurfaceXyzdataEval(surface, uv, NULL, NULL, NULL, outward) == PRO_TK_NO_ERROR) {
+            ReplyAdd(",\"outward_normal\":");
+            ReplyVector(outward);
+        }
+    } else if (surface_data->type == PRO_SRF_CYL) {
+        ProCylinderdata *cylinder = &surface_data->srf_shape.cylinder;
+        ReplyAdd(",\"axis_origin_mm\":");
+        ReplyVector(cylinder->origin);
+        ReplyAdd(",\"axis\":");
+        ReplyVector(cylinder->e3);
+        ReplyAdd(",\"radius_mm\":");
+        if (_finite(cylinder->radius)) ReplyAdd("%.17g", cylinder->radius);
+        else ReplyAdd("null");
+    }
+    ProGeomitemdataFree(&geometry);
+    if (listing->include_edges && !response_full) {
+        struct ContourListing contours;
+        contours.surface = surface;
+        contours.count = 0;
+        ReplyAdd(",\"contours\":[");
+        status = ProSurfaceContourVisit(surface, ListContour, NULL, &contours);
+        ReplyAdd("]");
+        if (status != PRO_TK_NO_ERROR && status != PRO_TK_E_NOT_FOUND) return status;
+    }
+    ReplyAdd("}");
+    return response_full ? ERR_OUTPUT_LIMIT : PRO_TK_NO_ERROR;
+}
+
+struct ReferenceListing {
+    ProSolid solid;
+    int count;
+};
+
+static ProError ListDatumPlane(ProGeomitem *item, ProError status, ProAppData data)
+{
+    int *count = (int *)data;
+    ProGeomitemdata *geometry = NULL;
+    ProFeature datum;
+    ProName name = L"";
+
+    if (status != PRO_TK_NO_ERROR) return status;
+    if (ProGeomitemFeatureGet(item, &datum) != PRO_TK_NO_ERROR ||
+        ProGeomitemdataGet(item, &geometry) != PRO_TK_NO_ERROR) return PRO_TK_NO_ERROR;
+    if (geometry != NULL && geometry->data.p_surface_data != NULL &&
+        geometry->data.p_surface_data->type == PRO_SRF_PLANE) {
+        ProPlanedata *plane = &geometry->data.p_surface_data->srf_shape.plane;
+        ProModelitemNameGet(&datum, name);
+        ReplyAdd("%s{\"id\":%d,\"feature_id\":%d,\"name\":", (*count)++ ? "," : "", item->id, datum.id);
+        ReplyWideString(name);
+        ReplyAdd(",");
+        ReplyPlaneFrame(plane->origin, plane->e1, plane->e2, plane->e3);
+        ReplyAdd("}");
+    }
+    if (geometry != NULL) ProGeomitemdataFree(&geometry);
+    return response_full ? ERR_OUTPUT_LIMIT : PRO_TK_NO_ERROR;
+}
+
+static ProError ListDatumPlanes(ProFeature *feature, ProError status, ProAppData data)
+{
+    ProFeattype type;
+    ProFeatStatus state;
+
+    if (status != PRO_TK_NO_ERROR) return status;
+    if (ProFeatureTypeGet(feature, &type) != PRO_TK_NO_ERROR || type != PRO_FEAT_DATUM ||
+        ProFeatureStatusGet(feature, &state) != PRO_TK_NO_ERROR || state != PRO_FEAT_ACTIVE) return PRO_TK_NO_ERROR;
+    status = ProFeatureGeomitemVisit(feature, PRO_SURFACE, ListDatumPlane, NULL, data);
+    return status == PRO_TK_E_NOT_FOUND ? PRO_TK_NO_ERROR : status;
+}
+
+static ProError ListAxis(ProAxis axis, ProError status, ProAppData data)
+{
+    struct ReferenceListing *listing = (struct ReferenceListing *)data;
+    ProGeomitem item;
+    ProFeature owner;
+    ProFeattype type;
+    ProGeomitemdata *geometry = NULL;
+    Pro3dPnt origin, end, direction;
+    double length;
+    int index;
+
+    if (status != PRO_TK_NO_ERROR) return status;
+    if (ProAxisToGeomitem(listing->solid, axis, &item) != PRO_TK_NO_ERROR ||
+        ProGeomitemFeatureGet(&item, &owner) != PRO_TK_NO_ERROR ||
+        ProFeatureTypeGet(&owner, &type) != PRO_TK_NO_ERROR || type != PRO_FEAT_DATUM_AXIS ||
+        ProAxisDataGet(axis, &geometry) != PRO_TK_NO_ERROR) return PRO_TK_NO_ERROR;
+    status = geometry != NULL && geometry->data.p_curve_data != NULL ?
+        ProLinedataGet(geometry->data.p_curve_data, origin, end) : PRO_TK_INVALID_TYPE;
+    if (geometry != NULL) ProGeomitemdataFree(&geometry);
+    if (status != PRO_TK_NO_ERROR) return PRO_TK_NO_ERROR;
+    for (index = 0; index < 3; ++index) direction[index] = end[index] - origin[index];
+    length = sqrt(direction[0] * direction[0] + direction[1] * direction[1] + direction[2] * direction[2]);
+    if (!_finite(length) || length <= 0.0) return PRO_TK_NO_ERROR;
+    for (index = 0; index < 3; ++index) direction[index] /= length;
+    ReplyAdd("%s{\"id\":%d,\"feature_id\":%d", listing->count++ ? "," : "", item.id, owner.id);
+    ReplyAdd(",\"origin_mm\":");
+    ReplyVector(origin);
+    ReplyAdd(",\"direction\":");
+    ReplyVector(direction);
+    ReplyAdd("}");
+    return response_full ? ERR_OUTPUT_LIMIT : PRO_TK_NO_ERROR;
+}
+
+static ProError ListCoordinateSystem(ProCsys csys, ProError status, ProAppData data)
+{
+    struct ReferenceListing *listing = (struct ReferenceListing *)data;
+    ProGeomitem item;
+    ProFeature feature;
+    ProName name = L"";
+
+    if (status != PRO_TK_NO_ERROR) return status;
+    status = ProCsysToGeomitem(listing->solid, csys, &item);
+    if (status != PRO_TK_NO_ERROR) return status;
+    if (ProModelitemNameGet(&item, name) != PRO_TK_NO_ERROR &&
+        ProGeomitemFeatureGet(&item, &feature) == PRO_TK_NO_ERROR)
+        ProModelitemNameGet(&feature, name);
+    ReplyAdd("%s{\"id\":%d,\"name\":", listing->count++ ? "," : "", item.id);
+    ReplyWideString(name);
+    ReplyAdd("}");
+    return response_full ? ERR_OUTPUT_LIMIT : PRO_TK_NO_ERROR;
+}
+
+static ProError ListSketchCurve(ProGeomitem *item, ProError status, ProAppData data)
+{
+    int *count = (int *)data;
+    ProCurve curve;
+    ProEnttype type;
+    ProGeomitemdata *geometry = NULL;
+    Pro3dPnt start, end;
+    double length;
+    const char *label;
+
+    if (status != PRO_TK_NO_ERROR) return status;
+    if (ProGeomitemToCurve(item, &curve) != PRO_TK_NO_ERROR ||
+        ProCurveTypeGet(curve, &type) != PRO_TK_NO_ERROR) return PRO_TK_NO_ERROR;
+    if (type == PRO_ENT_LINE) label = "line";
+    else if (type == PRO_ENT_ARC) label = "arc";
+    else if (type == PRO_ENT_CIRCLE) label = "circle";
+    else return PRO_TK_NO_ERROR;
+    ReplyAdd("%s{\"id\":%d,\"type\":\"%s\",\"feature_id\":", (*count)++ ? "," : "", item->id, label);
+    ReplyGeometryOwner(item);
+    ReplyAdd(",\"length_mm\":");
+    if (ProCurveLengthEval(curve, &length) == PRO_TK_NO_ERROR && _finite(length)) ReplyAdd("%.17g", length);
+    else ReplyAdd("null");
+    ReplyAdd(",\"start_mm\":");
+    if (ProCurveXyzdataEval(curve, 0.0, start, NULL, NULL) == PRO_TK_NO_ERROR) ReplyVector(start);
+    else ReplyAdd("null");
+    ReplyAdd(",\"end_mm\":");
+    if (ProCurveXyzdataEval(curve, 1.0, end, NULL, NULL) == PRO_TK_NO_ERROR) ReplyVector(end);
+    else ReplyAdd("null");
+    if ((type == PRO_ENT_ARC || type == PRO_ENT_CIRCLE) && ProCurveDataGet(curve, &geometry) == PRO_TK_NO_ERROR)
+        ReplyCircularCurve(geometry);
+    if (geometry != NULL) ProGeomitemdataFree(&geometry);
+    ReplyAdd("}");
+    return response_full ? ERR_OUTPUT_LIMIT : PRO_TK_NO_ERROR;
+}
+
+static ProError ListSketchCurves(ProFeature *feature, ProError status, ProAppData data)
+{
+    ProFeattype type;
+    ProFeatStatus state;
+    if (status != PRO_TK_NO_ERROR) return status;
+    if (ProFeatureTypeGet(feature, &type) != PRO_TK_NO_ERROR || type != PRO_FEAT_CURVE ||
+        ProFeatureStatusGet(feature, &state) != PRO_TK_NO_ERROR || state != PRO_FEAT_ACTIVE) return PRO_TK_NO_ERROR;
+    status = ProFeatureGeomitemVisit(feature, PRO_CURVE, ListSketchCurve, NULL, data);
+    return status == PRO_TK_E_NOT_FOUND ? PRO_TK_NO_ERROR : status;
+}
+
+struct QuiltListing {
+    struct SurfaceListing surfaces;
+    int target_id;
+    int count;
+    int matched;
+};
+
+static ProError ListQuilt(ProQuilt quilt, ProError status, ProAppData data)
+{
+    struct QuiltListing *listing = (struct QuiltListing *)data;
+    int id;
+    if (status != PRO_TK_NO_ERROR) return status;
+    status = ProQuiltIdGet(quilt, &id);
+    if (status != PRO_TK_NO_ERROR) return status;
+    if (listing->surfaces.target_id && id != listing->target_id) return PRO_TK_NO_ERROR;
+    ReplyAdd("%s{\"id\":%d,\"surfaces\":[", listing->count++ ? "," : "", id);
+    listing->surfaces.count = 0;
+    status = ProQuiltSurfaceVisit(quilt, ListSurface, NULL, &listing->surfaces);
+    listing->matched += listing->surfaces.count;
+    ReplyAdd("]}");
+    return status == PRO_TK_E_NOT_FOUND ? PRO_TK_NO_ERROR : status;
+}
+
+static ProError InspectGeometry(ProSolid solid, int surface_id, int include_edges,
+                                int include_references, int include_quilts)
+{
+    struct SurfaceListing listing;
+    ProMdlsubtype subtype;
+    ProError status;
+    listing.solid = solid;
+    listing.target_id = surface_id;
+    listing.include_edges = include_edges;
+    listing.count = 0;
+    listing.solid_faces = 1;
+    listing.sheet_metal = ProMdlSubtypeGet((ProMdl)solid, &subtype) == PRO_TK_NO_ERROR &&
+                          subtype == PROMDLSTYPE_PART_SHEETMETAL;
+    BridgeSetStage("inspect_solid_faces");
+    ReplyAdd(",\"surfaces\":[");
+    status = ProSolidSurfaceVisit(solid, ListSurface, NULL, &listing);
+    if (status != PRO_TK_NO_ERROR && status != PRO_TK_E_NOT_FOUND) return status;
+    ReplyAdd("]");
+    if (include_quilts) {
+        struct QuiltListing quilts = { 0 };
+        ProSurface target;
+        ProQuilt target_quilt;
+        quilts.surfaces = listing;
+        quilts.surfaces.sheet_metal = 0;
+        quilts.surfaces.solid_faces = 0;
+        if (surface_id && ProSurfaceInit((ProMdl)solid, surface_id, &target) == PRO_TK_NO_ERROR &&
+            ProSurfaceQuiltGet(solid, target, &target_quilt) == PRO_TK_NO_ERROR)
+            ProQuiltIdGet(target_quilt, &quilts.target_id);
+        BridgeSetStage("inspect_quilt_faces");
+        ReplyAdd(",\"quilts\":[");
+        status = ProSolidQuiltVisit(solid, ListQuilt, NULL, &quilts);
+        if (status != PRO_TK_NO_ERROR && status != PRO_TK_E_NOT_FOUND) return status;
+        ReplyAdd("]");
+        listing.count += quilts.matched;
+    }
+    if (surface_id && !listing.count) return PRO_TK_E_NOT_FOUND;
+    if (include_references) {
+        struct ReferenceListing references;
+        int planes = 0, curves = 0;
+        references.solid = solid;
+        references.count = 0;
+        BridgeSetStage("inspect_datum_references_and_sketch_curves");
+        ReplyAdd(",\"datum_planes\":[");
+        status = ProSolidFeatVisit(solid, ListDatumPlanes, NULL, &planes);
+        if (status != PRO_TK_NO_ERROR && status != PRO_TK_E_NOT_FOUND) return status;
+        ReplyAdd("],\"axes\":[");
+        status = ProSolidAxisVisit(solid, ListAxis, NULL, &references);
+        if (status != PRO_TK_NO_ERROR && status != PRO_TK_E_NOT_FOUND) return status;
+        ReplyAdd("],\"coordinate_systems\":[");
+        references.count = 0;
+        status = ProSolidCsysVisit(solid, ListCoordinateSystem, NULL, &references);
+        if (status != PRO_TK_NO_ERROR && status != PRO_TK_E_NOT_FOUND) return status;
+        ReplyAdd("],\"curves\":[");
+        status = ProSolidFeatVisit(solid, ListSketchCurves, NULL, &curves);
+        if (status != PRO_TK_NO_ERROR && status != PRO_TK_E_NOT_FOUND) return status;
+        ReplyAdd("]");
+    }
     return PRO_TK_NO_ERROR;
 }
 
 struct DimensionLookup {
     int id;
-    int found;
+    const wchar_t *symbol;
+    int matches;
     ProDimension dimension;
 };
 
 static ProError FindDimension(ProDimension *dimension, ProError status, ProAppData data)
 {
     struct DimensionLookup *lookup = (struct DimensionLookup *)data;
+    ProName symbol;
     if (status != PRO_TK_NO_ERROR) return status;
-    if (dimension->id == lookup->id) {
-        lookup->found = 1;
+    if (lookup->symbol ? ProDimensionSymbolGet(dimension, symbol) == PRO_TK_NO_ERROR &&
+                         !_wcsicmp(symbol, lookup->symbol) : dimension->id == lookup->id) {
+        ++lookup->matches;
         lookup->dimension = *dimension;
     }
     return PRO_TK_NO_ERROR;
@@ -406,22 +1306,33 @@ static ProError Regenerate(ProSolid solid)
     return PRO_TK_NO_ERROR;
 }
 
-static ProError ChangeDimension(ProSolid solid, int feature_id, int dimension_id, double value)
+static ProError ChangeDimension(ProSolid solid, int feature_id, const char *selector,
+                                enum DimensionUnit unit, double value)
 {
     ProFeature feature;
-    struct DimensionLookup lookup;
+    struct DimensionLookup lookup = {0};
+    ProName symbol;
     ProBoolean driving;
     ProError result;
-    double previous;
+    double previous, actual = 0.0;
+    if (!ParseInteger(selector, 0, &lookup.id)) {
+        if (!ParseDimensionSymbol(selector, symbol)) return PRO_TK_BAD_INPUTS;
+        lookup.symbol = symbol;
+    }
     BridgeSetStage("find_driving_dimension_on_feature");
     result = ProFeatureInit(solid, feature_id, &feature);
     if (result != PRO_TK_NO_ERROR) return result;
-    lookup.id = dimension_id;
-    lookup.found = 0;
     result = ProFeatureDimensionVisit(&feature, FindDimension, NULL, &lookup);
     if (result != PRO_TK_NO_ERROR) return result;
-    if (!lookup.found) return PRO_TK_E_NOT_FOUND;
-    if (!IsLengthDimension(&lookup.dimension)) return ERR_NON_LENGTH_DIMENSION;
+    if (!lookup.matches) return PRO_TK_E_NOT_FOUND;
+    if (lookup.matches > 1) {
+        BridgeSetStage("dimension_symbol_matches_more_than_one_dimension_use_id");
+        return ERR_AMBIGUOUS_DIMENSION;
+    }
+    if (NativeDimensionUnit(&lookup.dimension) != unit) {
+        BridgeSetStage("match_dimension_unit_mm_or_deg");
+        return ERR_DIMENSION_UNIT;
+    }
     result = ProDimensionIsDriving(&lookup.dimension, &driving);
     if (result != PRO_TK_NO_ERROR) return result;
     if (!driving) return PRO_TK_BAD_INPUTS;
@@ -432,6 +1343,12 @@ static ProError ChangeDimension(ProSolid solid, int feature_id, int dimension_id
     if (result != PRO_TK_NO_ERROR) return result;
     BridgeSetStage("regenerate_after_dimension_edit");
     result = Regenerate(solid);
+    if (result == PRO_TK_NO_ERROR) {
+        BridgeSetStage("verify_regenerated_dimension_value");
+        result = ProDimensionValueGet(&lookup.dimension, &actual);
+        if (result == PRO_TK_NO_ERROR && (!_finite(actual) || fabs(actual - value) > 1e-8 * (1.0 + value)))
+            result = PRO_TK_NO_CHANGE;
+    }
     if (result != PRO_TK_NO_ERROR) {
         if (ProDimensionValueSet(&lookup.dimension, previous) != PRO_TK_NO_ERROR ||
             Regenerate(solid) != PRO_TK_NO_ERROR) {
@@ -440,8 +1357,9 @@ static ProError ChangeDimension(ProSolid solid, int feature_id, int dimension_id
         }
         return result;
     }
-    ReplyAdd(",\"feature_id\":%d,\"dimension_id\":%d,\"previous_value\":%.17g,\"value\":%.17g",
-             feature_id, dimension_id, previous, value);
+    ReplyAdd(",\"feature_id\":%d,\"dimension_id\":%d,\"previous_value\":%.17g,\"value\":%.17g,\"unit\":\"%s\"",
+             feature_id, lookup.dimension.id, previous, actual, unit == DIM_UNIT_MM ? "mm" : "deg");
+    BridgeRefitCurrentView((ProMdl)solid);
     return PRO_TK_NO_ERROR;
 }
 
@@ -451,56 +1369,668 @@ static void PartReply(ProName name)
     ReplyWideString(name);
 }
 
+static const char *ModelTypeName(ProMdlType type)
+{
+    if (type == PRO_MDL_ASSEMBLY) return "assembly";
+    if (type == PRO_MDL_PART) return "part";
+    return "other";
+}
+
+static void ReplyMatrix(const ProMatrix matrix)
+{
+    int row;
+    ReplyAdd("[");
+    for (row = 0; row < 4; ++row) {
+        if (row) ReplyAdd(",");
+        ReplyAdd("[");
+        ReplyAdd("%.17g,%.17g,%.17g,%.17g", matrix[row][0], matrix[row][1],
+                 matrix[row][2], matrix[row][3]);
+        ReplyAdd("]");
+    }
+    ReplyAdd("]");
+}
+
+static ProError InspectAssembly(ProMdl model)
+{
+    BridgeAssemblyComponentInfo *components = NULL;
+    int count = 0, index;
+    ProError result;
+    BridgeSetStage("inspect_native_assembly_components");
+    result = BridgeAssemblyInspect((ProAssembly)model, &components, &count);
+    if (result != PRO_TK_NO_ERROR) return result;
+    ReplyAdd(",\"model_type\":\"assembly\",\"features\":[");
+    for (index = 0; index < count; ++index) {
+        BridgeAssemblyComponentInfo *item = &components[index];
+        if (index) ReplyAdd(",");
+        ReplyAdd("{\"id\":%d,\"type\":\"component\",\"type_code\":%d,\"model\":",
+                 item->id, item->type_code);
+        ReplyWideString(item->model_name);
+        ReplyAdd(",\"model_type\":\"%s\",\"placed\":%s,\"underconstrained\":%s,\"frozen\":%s,\"fixed\":%s,\"constraint_count\":%d",
+                 ModelTypeName(item->model_type), item->placed ? "true" : "false",
+                 item->underconstrained ? "true" : "false",
+                 item->frozen ? "true" : "false", item->fixed ? "true" : "false", item->constraint_count);
+        ReplyAdd(",\"position\":");
+        if (item->position_valid) ReplyMatrix(item->position);
+        else ReplyAdd("null");
+        ReplyAdd("}");
+    }
+    ReplyAdd("]");
+    BridgeAssemblyInspectFree(&components);
+    return response_full ? ERR_OUTPUT_LIMIT : PRO_TK_NO_ERROR;
+}
+
+static void ReplyComponentPath(const BridgeComponentPath *path)
+{
+    int index;
+    ReplyAdd("[");
+    for (index = 0; index < path->length; ++index) ReplyAdd("%s%d", index ? "," : "", path->ids[index]);
+    ReplyAdd("]");
+}
+
+static const struct {
+    ProAsmcompConstrType type;
+    const char *name;
+} constraint_types[] = {
+    {PRO_ASM_MATE, "mate"}, {PRO_ASM_MATE_OFF, "mate_offset"},
+    {PRO_ASM_ALIGN, "align"}, {PRO_ASM_ALIGN_OFF, "align_offset"},
+    {PRO_ASM_INSERT, "insert"}, {PRO_ASM_ORIENT, "orient"}, {PRO_ASM_CSYS, "csys"}
+};
+
+static const char *ConstraintTypeName(ProAsmcompConstrType type)
+{
+    size_t index;
+    for (index = 0; index < _countof(constraint_types); ++index) {
+        if (type == constraint_types[index].type) return constraint_types[index].name;
+    }
+    if (type == PRO_ASM_FIX) return "fix";
+    if (type == PRO_ASM_DEF_PLACEMENT) return "default";
+    if (type == PRO_ASM_TANGENT) return "tangent";
+    return "other";
+}
+
+static const char *ReferenceKind(const BridgeAssemblyReference *reference)
+{
+    if (reference->type == PRO_SURFACE) return reference->datum_plane ? "datum_plane" : "surface";
+    if (reference->type == PRO_AXIS) return "axis";
+    if (reference->type == PRO_CSYS) return "coordinate_system";
+    if (reference->type == PRO_EDGE) return "edge";
+    if (reference->type == PRO_POINT) return "point";
+    return "other";
+}
+
+static void ReplyAssemblyReference(const BridgeAssemblyReference *reference, int assembly_side)
+{
+    const char *side;
+    if (!reference->valid) {
+        ReplyAdd("null");
+        return;
+    }
+    side = reference->side == PRO_DATUM_SIDE_YELLOW ? "yellow" :
+           reference->side == PRO_DATUM_SIDE_RED ? "red" : "none";
+    ReplyAdd("{\"kind\":\"%s\",\"native_type\":%d,\"id\":%d,\"side\":\"%s\"",
+             ReferenceKind(reference), (int)reference->type, reference->id, side);
+    if (assembly_side || reference->path.length) {
+        ReplyAdd(",\"path\":");
+        ReplyComponentPath(&reference->path);
+    }
+    ReplyAdd("}");
+}
+
+static ProError InspectAssemblyConstraints(ProAssembly assembly, int component_id)
+{
+    BridgeAssemblyConstraint *constraints = NULL;
+    ProAsmcomp component;
+    ProBoolean state;
+    ProError status;
+    int count, index;
+
+    status = BridgeAssemblyGetConstraints(assembly, component_id, &constraints, &count);
+    if (status != PRO_TK_NO_ERROR) return status;
+    ReplyAdd(",\"component_id\":%d,\"constraint_count\":%d", component_id, count);
+    if (ProFeatureInit((ProSolid)assembly, component_id, &component) == PRO_TK_NO_ERROR) {
+        if (ProAsmcompIsPlaced(&component, &state) == PRO_TK_NO_ERROR)
+            ReplyAdd(",\"placed\":%s", state ? "true" : "false");
+        if (ProAsmcompIsUnderconstrained(&component, &state) == PRO_TK_NO_ERROR)
+            ReplyAdd(",\"underconstrained\":%s", state ? "true" : "false");
+        if (ProAsmcompIsFrozen(&component, &state) == PRO_TK_NO_ERROR)
+            ReplyAdd(",\"frozen\":%s", state ? "true" : "false");
+    }
+    ReplyAdd(",\"constraints\":[");
+    for (index = 0; index < count && !response_full; ++index) {
+        const BridgeAssemblyConstraint *constraint = &constraints[index];
+        ReplyAdd("%s{\"type\":\"%s\",\"native_type\":%d,\"attributes\":%d,\"assembly_reference\":",
+                 index ? "," : "", ConstraintTypeName(constraint->type), (int)constraint->type, constraint->attributes);
+        ReplyAssemblyReference(&constraint->assembly_reference, 1);
+        ReplyAdd(",\"component_reference\":");
+        ReplyAssemblyReference(&constraint->component_reference, 0);
+        ReplyAdd(",\"offset_mm\":");
+        if (constraint->offset_valid) ReplyAdd("%.17g", constraint->offset);
+        else ReplyAdd("null");
+        ReplyAdd("}");
+    }
+    ReplyAdd("]");
+    BridgeAssemblyConstraintsFree(&constraints);
+    return PRO_TK_NO_ERROR;
+}
+
+static void ReplyBomModel(const wchar_t *name, ProMdlType type)
+{
+    ReplyAdd("\"model\":");
+    if (name[0]) ReplyWideString(name);
+    else ReplyAdd("null");
+    ReplyAdd(",\"model_type\":\"%s\"", ModelTypeName(type));
+}
+
+static ProError InspectAssemblyBom(ProAssembly assembly)
+{
+    BridgeAssemblyBom bom;
+    ProError status;
+    int index;
+
+    status = BridgeAssemblyBomGet(assembly, &bom);
+    if (status != PRO_TK_NO_ERROR) return status;
+    ReplyAdd(",\"complete\":%s,\"items\":[", bom.complete ? "true" : "false");
+    for (index = 0; index < bom.item_count && !response_full; ++index) {
+        const BridgeBomItem *item = &bom.items[index];
+        ReplyAdd("%s{", index ? "," : "");
+        ReplyBomModel(item->model_name, item->model_type);
+        ReplyAdd(",\"quantity\":%d,\"available_quantity\":%d}", item->quantity, item->available_quantity);
+    }
+    ReplyAdd("],\"occurrences\":[");
+    for (index = 0; index < bom.occurrence_count && !response_full; ++index) {
+        const BridgeBomOccurrence *item = &bom.occurrences[index];
+        ReplyAdd("%s{\"path\":", index ? "," : "");
+        ReplyComponentPath(&item->path);
+        ReplyAdd(",");
+        ReplyBomModel(item->model_name, item->model_type);
+        ReplyAdd(",\"status\":%d,\"available\":%s}", (int)item->feature_status, item->available ? "true" : "false");
+    }
+    ReplyAdd("]");
+    BridgeAssemblyBomFree(&bom);
+    return PRO_TK_NO_ERROR;
+}
+
+static void ReplyInterferenceComponent(const BridgeComponentPath *path, const wchar_t *name)
+{
+    ReplyAdd("{\"path\":");
+    ReplyComponentPath(path);
+    ReplyAdd(",\"model\":");
+    ReplyWideString(name);
+    ReplyAdd("}");
+}
+
+static ProError InspectAssemblyInterference(ProAssembly assembly)
+{
+    BridgeInterferencePair *pairs = NULL;
+    ProError status;
+    int count, index;
+
+    status = BridgeAssemblyInterference(assembly, &pairs, &count);
+    if (status != PRO_TK_NO_ERROR) return status;
+    ReplyAdd(",\"pair_count\":%d,\"pairs\":[", count);
+    for (index = 0; index < count && !response_full; ++index) {
+        const BridgeInterferencePair *pair = &pairs[index];
+        ReplyAdd("%s{\"first\":", index ? "," : "");
+        ReplyInterferenceComponent(&pair->first_path, pair->first_name);
+        ReplyAdd(",\"second\":");
+        ReplyInterferenceComponent(&pair->second_path, pair->second_name);
+        ReplyAdd(",\"volume_mm3\":");
+        if (pair->volume_valid) ReplyAdd("%.17g", pair->volume_mm3);
+        else ReplyAdd("null");
+        ReplyAdd("}");
+    }
+    ReplyAdd("]");
+    BridgeAssemblyInterferenceFree(&pairs);
+    return PRO_TK_NO_ERROR;
+}
+
+static void ReplyExplodeMove(const BridgeExplodeMoveInfo *move)
+{
+    int index;
+    const char *type = move->type == PRO_EXPLDANIM_MOVE_TRANSLATE ? "translate" :
+                       move->type == PRO_EXPLDANIM_MOVE_ROTATE ? "rotate" : "other";
+    ReplyAdd("{\"type\":\"%s\",\"native_type\":%d,\"origin\":", type, move->type);
+    ReplyVector(move->origin);
+    ReplyAdd(",\"direction\":");
+    ReplyVector(move->direction);
+    ReplyAdd(",\"value\":");
+    if (_finite(move->value)) ReplyAdd("%.17g", move->value);
+    else ReplyAdd("null");
+    ReplyAdd(",\"paths\":[");
+    for (index = 0; index < move->path_count && !response_full; ++index) {
+        if (index) ReplyAdd(",");
+        ReplyComponentPath(&move->paths[index]);
+    }
+    ReplyAdd("]}");
+}
+
+static ProError InspectAssemblyExplodedViews(ProAssembly assembly)
+{
+    BridgeExplodeViews views;
+    ProError status;
+    int index, move_index;
+
+    status = BridgeAssemblyExplodeViewsGet(assembly, &views);
+    if (status != PRO_TK_NO_ERROR) return status;
+    ReplyAdd(",\"exploded\":%s,\"active_name\":", views.exploded ? "true" : "false");
+    if (views.active_name[0]) ReplyWideString(views.active_name);
+    else ReplyAdd("null");
+    ReplyAdd(",\"views\":[");
+    for (index = 0; index < views.view_count && !response_full; ++index) {
+        const BridgeExplodeView *view = &views.views[index];
+        ReplyAdd("%s{\"id\":%d,\"name\":", index ? "," : "", view->id);
+        ReplyWideString(view->name);
+        ReplyAdd(",\"moves\":[");
+        for (move_index = 0; move_index < view->move_count && !response_full; ++move_index) {
+            if (move_index) ReplyAdd(",");
+            ReplyExplodeMove(&view->moves[move_index]);
+        }
+        ReplyAdd("]}");
+    }
+    ReplyAdd("]");
+    BridgeAssemblyExplodeViewsFree(&views);
+    return PRO_TK_NO_ERROR;
+}
+
+static ProError ResolveComponent(ProName name, ProMdl *model)
+{
+    ProPath path;
+    ProMdldata source;
+    ProMdl candidate = NULL;
+    ProMdlType type;
+    ProError result;
+    size_t length;
+    ManagedPart *managed;
+
+    for (managed = managed_parts; managed != NULL; managed = managed->next) {
+        if (!_wcsicmp(managed->name, name)) {
+            *model = managed->model;
+            return ConfirmMetric(*model);
+        }
+    }
+
+    if (ProMdlInit(name, PRO_MDL_PART, &candidate) == PRO_TK_NO_ERROR ||
+        ProMdlInit(name, PRO_MDL_ASSEMBLY, &candidate) == PRO_TK_NO_ERROR) {
+        result = ProMdlTypeGet(candidate, &type);
+        if (result != PRO_TK_NO_ERROR) return result;
+        if (type != PRO_MDL_PART && type != PRO_MDL_ASSEMBLY) return PRO_TK_BAD_CONTEXT;
+        result = ProMdlDataGet(candidate, &source);
+        if (result != PRO_TK_NO_ERROR) return result;
+        length = wcslen(source.path);
+        while (length > 3 && (source.path[length - 1] == L'\\' || source.path[length - 1] == L'/'))
+            source.path[--length] = L'\0';
+        result = CheckModelOrigin(candidate);
+        if (result != PRO_TK_NO_ERROR) return result;
+        *model = candidate;
+        return ConfirmMetric(candidate);
+    }
+    if (FindSavedPart(name, path)) type = PRO_MDL_PART;
+    else if (FindSavedAssembly(name, path)) type = PRO_MDL_ASSEMBLY;
+    else return PRO_TK_E_NOT_FOUND;
+    BridgeSetStage(type == PRO_MDL_ASSEMBLY ? "load_assembly_component" : "load_part_component");
+    result = ProMdlLoad(path, type, PRO_B_FALSE, &candidate);
+    if (result != PRO_TK_NO_ERROR) return result;
+    *model = candidate;
+    return ConfirmMetric(candidate);
+}
+
+static int ParseBoolean(const char *text, int *value)
+{
+    return ParseInteger(text, 0, value) && *value <= 1;
+}
+
+static int ParseComponentPath(const char *text, BridgeComponentPath *path)
+{
+    path->length = 0;
+    if (!strcmp(text, "-")) return 1;
+    for (;;) {
+        char *end;
+        unsigned long id;
+        if (path->length >= PRO_MAX_ASSEM_LEVEL || *text < '0' || *text > '9') return 0;
+        id = strtoul(text, &end, 10);
+        if (id == 0 || id > INT_MAX) return 0;
+        path->ids[path->length++] = (int)id;
+        if (!*end) return 1;
+        if (*end != '/') return 0;
+        text = end + 1;
+    }
+}
+
+static int ParseConstraintReference(char **fields, BridgeAssemblyReference *reference)
+{
+    if (!strcmp(fields[0], "surface") || !strcmp(fields[0], "datum_plane")) {
+        reference->type = PRO_SURFACE;
+        reference->datum_plane = strcmp(fields[0], "datum_plane") == 0 ? PRO_B_TRUE : PRO_B_FALSE;
+    } else if (!strcmp(fields[0], "axis")) reference->type = PRO_AXIS;
+    else if (!strcmp(fields[0], "coordinate_system")) reference->type = PRO_CSYS;
+    else return 0;
+    if (!ParseInteger(fields[1], 1, &reference->id)) return 0;
+    if (!strcmp(fields[2], "none")) reference->side = PRO_DATUM_SIDE_NONE;
+    else if (!strcmp(fields[2], "yellow")) reference->side = PRO_DATUM_SIDE_YELLOW;
+    else if (!strcmp(fields[2], "red")) reference->side = PRO_DATUM_SIDE_RED;
+    else return 0;
+    reference->valid = PRO_B_TRUE;
+    return 1;
+}
+
+static int ParseConstraint(char **fields, BridgeAssemblyConstraint *constraint)
+{
+    size_t index;
+    for (index = 0; index < _countof(constraint_types); ++index) {
+        if (!strcmp(fields[0], constraint_types[index].name)) break;
+    }
+    if (index == _countof(constraint_types)) return 0;
+    constraint->type = constraint_types[index].type;
+    constraint->offset_valid = (constraint->type == PRO_ASM_MATE_OFF || constraint->type == PRO_ASM_ALIGN_OFF) ?
+        PRO_B_TRUE : PRO_B_FALSE;
+    return ParseComponentPath(fields[1], &constraint->assembly_reference.path) &&
+        ParseConstraintReference(fields + 2, &constraint->assembly_reference) &&
+        ParseConstraintReference(fields + 5, &constraint->component_reference) &&
+        ParseLength(fields[8], 1, &constraint->offset) && (constraint->offset_valid || constraint->offset == 0.0);
+}
+
+static ProError SetAssemblyConstraints(ProAssembly assembly, int component_id, char **fields, size_t field_count)
+{
+    BridgeAssemblyConstraint constraints[BRIDGE_MAX_CONSTRAINTS] = {0};
+    ProError status;
+    size_t index, count = field_count / CONSTRAINT_FIELDS;
+
+    if (field_count % CONSTRAINT_FIELDS || count < 1 || count > _countof(constraints)) return PRO_TK_BAD_INPUTS;
+    for (index = 0; index < count; ++index) {
+        if (!ParseConstraint(fields + index * CONSTRAINT_FIELDS, &constraints[index])) return PRO_TK_BAD_INPUTS;
+    }
+    status = BridgeAssemblySetConstraints(assembly, component_id, constraints, (int)count);
+    if (status == PRO_TK_NO_ERROR) {
+        BridgeRefitCurrentView((ProMdl)assembly);
+        ReplyAdd(",\"component_id\":%d,\"constraint_count\":%d", component_id, (int)count);
+    }
+    return status;
+}
+
+static ProError CreateAssemblyExplodedView(ProAssembly assembly, ProName view_name, char **fields, size_t field_count,
+                                            int replace, int activate)
+{
+    BridgeExplodeTranslation moves[BRIDGE_MAX_EXPLODE_MOVES] = {0};
+    ProError status;
+    size_t index, count = field_count / EXPLODE_MOVE_FIELDS;
+
+    if (field_count % EXPLODE_MOVE_FIELDS || count < 1 || count > _countof(moves)) return PRO_TK_BAD_INPUTS;
+    for (index = 0; index < count; ++index, fields += EXPLODE_MOVE_FIELDS) {
+        if (!ParseComponentPath(fields[0], &moves[index].path) || !moves[index].path.length ||
+            !ParseLength(fields[1], 1, &moves[index].translation[0]) ||
+            !ParseLength(fields[2], 1, &moves[index].translation[1]) ||
+            !ParseLength(fields[3], 1, &moves[index].translation[2])) return PRO_TK_BAD_INPUTS;
+    }
+    status = BridgeAssemblyExplodeCreate(assembly, view_name, moves, (int)count, replace, activate);
+    if (status == PRO_TK_NO_ERROR) {
+        ReplyAdd(",\"view_name\":");
+        ReplyWideString(view_name);
+        ReplyAdd(",\"move_count\":%d", (int)count);
+    }
+    return status;
+}
+
+static ProError InspectAssemblyGeometry(ProAssembly assembly, char **fields, size_t count)
+{
+    BridgeComponentPath path;
+    ProAsmcomppath native_path;
+    ProMdl model;
+    ProName name;
+    ProError status;
+    int include_edges, include_references, include_quilts, surface_id = 0;
+
+    if ((count != 4 && count != 5) || !ParseComponentPath(fields[0], &path) ||
+        !ParseBoolean(fields[1], &include_edges) || !ParseBoolean(fields[2], &include_references) ||
+        !ParseBoolean(fields[3], &include_quilts) || (count == 5 && !ParseInteger(fields[4], 1, &surface_id)))
+        return PRO_TK_BAD_INPUTS;
+    status = BridgeAssemblyResolvePath(assembly, &path, &native_path, &model);
+    if (status == PRO_TK_NO_ERROR) status = ConfirmMetric(model);
+    if (status != PRO_TK_NO_ERROR) return status;
+    ReplyAdd(",\"component_path\":");
+    ReplyComponentPath(&path);
+    if (ProMdlNameGet(model, name) == PRO_TK_NO_ERROR) {
+        ReplyAdd(",\"component_model\":");
+        ReplyWideString(name);
+    }
+    return InspectGeometry((ProSolid)model, surface_id, include_edges, include_references, include_quilts);
+}
+
+static ProError ExecuteAssembly(ProName name, char **fields, size_t count)
+{
+    const char *command = fields[0];
+    ProMdl model, component;
+    ProName sub_name;
+    ProError status;
+    int component_id, fixed, replace, activate;
+    double translation[3], rotation[3];
+
+    status = TrackedAssembly(name, &model);
+    if (status != PRO_TK_NO_ERROR) return status;
+    BridgeSetStage("validate_assembly_arguments");
+    if (!strcmp(command, "assembly_inspect") && count == 2) return InspectAssembly(model);
+    if (!strcmp(command, "assembly_add_component") && count == 10 && ParseName(fields[2], sub_name) &&
+        ParseLength(fields[3], 1, &translation[0]) && ParseLength(fields[4], 1, &translation[1]) &&
+        ParseLength(fields[5], 1, &translation[2]) && ParseLength(fields[6], 1, &rotation[0]) &&
+        ParseLength(fields[7], 1, &rotation[1]) && ParseLength(fields[8], 1, &rotation[2]) &&
+        ParseBoolean(fields[9], &fixed)) {
+        ProFeature component_feature = {0};
+        status = ResolveComponent(sub_name, &component);
+        if (status != PRO_TK_NO_ERROR) return status;
+        status = BridgeAssemblyAddComponent((ProAssembly)model, (ProSolid)component,
+                                            translation, rotation, fixed, &component_feature);
+        if (status == PRO_TK_NO_ERROR) {
+            BridgeRefitCurrentView(model);
+            ReplyAdd(",\"feature_id\":%d,\"type\":\"component\",\"component\":", component_feature.id);
+            ReplyWideString(sub_name);
+        }
+        return status;
+    }
+    if (!strcmp(command, "assembly_geometry")) return InspectAssemblyGeometry((ProAssembly)model, fields + 2, count - 2);
+    if (!strcmp(command, "assembly_get_constraints") && count == 3 && ParseInteger(fields[2], 1, &component_id))
+        return InspectAssemblyConstraints((ProAssembly)model, component_id);
+    if (!strcmp(command, "assembly_set_constraints") && count > 3 && ParseInteger(fields[2], 1, &component_id))
+        return SetAssemblyConstraints((ProAssembly)model, component_id, fields + 3, count - 3);
+    if (!strcmp(command, "assembly_bom") && count == 2) return InspectAssemblyBom((ProAssembly)model);
+    if (!strcmp(command, "assembly_interference") && count == 2) return InspectAssemblyInterference((ProAssembly)model);
+    if (!strcmp(command, "assembly_explode_create") && count > 5 && ParseIdentifier(fields[2], sub_name) &&
+        ParseBoolean(fields[3], &replace) && ParseBoolean(fields[4], &activate))
+        return CreateAssemblyExplodedView((ProAssembly)model, sub_name, fields + 5, count - 5, replace, activate);
+    if (!strcmp(command, "assembly_explode_show") && count == 3 && ParseIdentifier(fields[2], sub_name))
+        return BridgeAssemblyExplodeShow((ProAssembly)model, sub_name);
+    if (!strcmp(command, "assembly_unexplode") && count == 2) return BridgeAssemblyUnexplode((ProAssembly)model);
+    if (!strcmp(command, "assembly_explode_views") && count == 2) return InspectAssemblyExplodedViews((ProAssembly)model);
+    return PRO_TK_BAD_INPUTS;
+}
+
+static int ParseSketchPlacement(char **fields, size_t count, size_t base, BridgeSketchPlacement *placement)
+{
+    if (count == base) return 1;
+    if (count != base + 2) return 0;
+    if (!strcmp(fields[base], "surface")) return ParseInteger(fields[base + 1], 1, &placement->surface_id);
+    if (!strcmp(fields[base], "datum")) return ParseInteger(fields[base + 1], 1, &placement->datum_plane_id);
+    return 0;
+}
+
+static int ParseExtrudeDirection(const char *field, BridgeExtrudeDirection *direction)
+{
+    if (!strcmp(field, "auto")) *direction = BRIDGE_EXTRUDE_DEFAULT;
+    else if (!strcmp(field, "+z")) *direction = BRIDGE_EXTRUDE_POSITIVE_Z;
+    else if (!strcmp(field, "-z")) *direction = BRIDGE_EXTRUDE_NEGATIVE_Z;
+    else if (!strcmp(field, "+normal")) *direction = BRIDGE_EXTRUDE_POSITIVE_NORMAL;
+    else if (!strcmp(field, "-normal")) *direction = BRIDGE_EXTRUDE_NEGATIVE_NORMAL;
+    else return 0;
+    return 1;
+}
+
 static ProError Execute(char *request)
 {
-    char *fields[7];
+    char *fields[REQUEST_FIELDS];
     char *context;
     char *field;
     size_t count = 0;
     ProName name;
     ProMdl model;
-    ProFeature feature;
+    ProFeature feature = {0};
+    BridgeSketchPlacement sketch_placement = {0};
+    BridgeExtrudeDirection extrude_direction = BRIDGE_EXTRUDE_DEFAULT;
     ProError result;
-    double width, height, diameter;
-    int reference_id, dimension_id;
+    double width, height, diameter, center_u = 0.0, center_v = 0.0, angle, depth;
+    int reference_id, second_id, instance_count, include_edges, include_references, include_quilts, created_id = 0;
     BridgeSetStage("validate_request");
     for (field = strtok_s(request, "\t\r\n", &context); field; field = strtok_s(NULL, "\t\r\n", &context)) {
         if (count == sizeof(fields) / sizeof(fields[0])) return PRO_TK_BAD_INPUTS;
         fields[count++] = field;
     }
     if (count == 1 && !strcmp(fields[0], "status")) {
-        ReplyAdd(",\"pid\":%lu,\"protocol\":2", (unsigned long)GetCurrentProcessId());
+        ReplyAdd(",\"pid\":%lu,\"protocol\":%d,\"bridge_version\":\"%s\"",
+                 (unsigned long)GetCurrentProcessId(), BRIDGE_PROTOCOL, BRIDGE_VERSION);
         if (tracked_model) PartReply(tracked_name);
         return PRO_TK_NO_ERROR;
     }
     if (count < 2 || !ParseName(fields[1], name)) return PRO_TK_BAD_INPUTS;
     PartReply(name);
-    if (!strcmp(fields[0], "new") && count == 2) return NewPart(name);
+    if (!strcmp(fields[0], "new") && count == 3 &&
+        (!strcmp(fields[2], "solid") || !strcmp(fields[2], "sheet_metal")))
+        return NewPart(name, !strcmp(fields[2], "sheet_metal"));
+    if (!strcmp(fields[0], "new_assembly") && count == 2) return NewAssembly(name);
     if (!strcmp(fields[0], "open") && count == 3 && ParseInteger(fields[2], 0, &reference_id) && reference_id <= 1)
         return OpenPart(name, reference_id);
+    if (!strcmp(fields[0], "open_assembly") && count == 3 && ParseInteger(fields[2], 0, &reference_id) && reference_id <= 1)
+        return OpenAssembly(name, reference_id);
+    if (!strncmp(fields[0], "assembly_", 9)) return ExecuteAssembly(name, fields, count);
+    if (!strcmp(fields[0], "save_assembly") && count == 2) {
+        result = TrackedAssembly(name, &model);
+        if (result != PRO_TK_NO_ERROR) return result;
+        return SaveModel(model, PRO_MDL_ASSEMBLY);
+    }
     result = TrackedPart(name, &model);
     if (result != PRO_TK_NO_ERROR) return result;
     if (!strcmp(fields[0], "inspect") && count == 2) return InspectPart(model);
     if (!strcmp(fields[0], "save") && count == 2) return SavePart(model);
     BridgeSetStage("validate_geometry_arguments");
-    if (!strcmp(fields[0], "dimension") && count == 5 && ParseInteger(fields[2], 1, &reference_id) &&
-        ParseInteger(fields[3], 0, &dimension_id) && ParseLength(fields[4], 0, &width))
-        return ChangeDimension((ProSolid)model, reference_id, dimension_id, width);
-    if (!strcmp(fields[0], "sketch") && count == 4 && ParseLength(fields[2], 0, &width) &&
-        ParseLength(fields[3], 0, &height)) {
-        result = BridgeSketchCreate((ProSolid)model, width, height, &feature);
-    } else if (!strcmp(fields[0], "extrude") && count == 4 && ParseInteger(fields[2], 1, &reference_id) &&
+    if (!strcmp(fields[0], "geometry") && (count == 5 || count == 6) &&
+        ParseInteger(fields[2], 0, &include_edges) && include_edges <= 1 &&
+        ParseInteger(fields[3], 0, &include_references) && include_references <= 1 &&
+        ParseInteger(fields[4], 0, &include_quilts) && include_quilts <= 1) {
+        reference_id = 0;
+        if (count == 6 && !ParseInteger(fields[5], 1, &reference_id)) return PRO_TK_BAD_INPUTS;
+        return InspectGeometry((ProSolid)model, reference_id, include_edges, include_references, include_quilts);
+    }
+    BridgeSetStage("validate_model_arguments");
+    if (!strcmp(fields[0], "dimension") && count == 6 && ParseInteger(fields[2], 1, &reference_id) &&
+        ParseLength(fields[5], 0, &width)) {
+        if (!strcmp(fields[4], "mm")) return ChangeDimension((ProSolid)model, reference_id, fields[3], DIM_UNIT_MM, width);
+        if (!strcmp(fields[4], "deg") && width <= 360.0)
+            return ChangeDimension((ProSolid)model, reference_id, fields[3], DIM_UNIT_DEG, width);
+        return PRO_TK_BAD_INPUTS;
+    }
+    if (!strcmp(fields[0], "sketch") &&
+        (count == 4 || (ParseSketchPlacement(fields, count, 6, &sketch_placement) &&
+                        ParseLength(fields[4], 1, &center_u) && ParseLength(fields[5], 1, &center_v))) &&
+        ParseLength(fields[2], 0, &width) && ParseLength(fields[3], 0, &height)) {
+        result = BridgeSketchCreate((ProSolid)model, width, height, center_u, center_v, &sketch_placement, &feature);
+    } else if (!strcmp(fields[0], "line") && ParseSketchPlacement(fields, count, 6, &sketch_placement) &&
+               ParseLength(fields[2], 1, &width) &&
+               ParseLength(fields[3], 1, &height) && ParseLength(fields[4], 1, &center_u) &&
+               ParseLength(fields[5], 1, &center_v)) {
+        result = BridgeLineSketchCreate((ProSolid)model, width, height, center_u, center_v,
+                                        &sketch_placement, &feature, &reference_id);
+        if (result == PRO_TK_NO_ERROR) ReplyAdd(",\"curve_id\":%d", reference_id);
+    } else if (!strcmp(fields[0], "circle") && ParseSketchPlacement(fields, count, 5, &sketch_placement) &&
+               ParseLength(fields[2], 1, &center_u) &&
+               ParseLength(fields[3], 1, &center_v) && ParseLength(fields[4], 0, &diameter)) {
+        result = BridgeCircleSketchCreate((ProSolid)model, center_u, center_v, diameter,
+                                          &sketch_placement, &feature, &reference_id);
+        if (result == PRO_TK_NO_ERROR) ReplyAdd(",\"curve_id\":%d", reference_id);
+    } else if (!strcmp(fields[0], "arc") && ParseSketchPlacement(fields, count, 7, &sketch_placement) &&
+               ParseLength(fields[2], 1, &center_u) &&
+               ParseLength(fields[3], 1, &center_v) && ParseLength(fields[4], 0, &width) &&
+               ParseLength(fields[5], 1, &angle) && fabs(angle) <= 360.0 &&
+               ParseLength(fields[6], 0, &depth) && depth < 360.0) {
+        result = BridgeArcSketchCreate((ProSolid)model, center_u, center_v, width, angle, depth,
+                                       &sketch_placement, &feature, &reference_id);
+        if (result == PRO_TK_NO_ERROR) ReplyAdd(",\"curve_id\":%d", reference_id);
+    } else if (!strcmp(fields[0], "axis") && count == 4 &&
+               (!strcmp(fields[2], "x") || !strcmp(fields[2], "y") || !strcmp(fields[2], "z")) &&
+               ParseLength(fields[3], 1, &width) && (fields[2][0] != 'z' || width == 0.0)) {
+        result = BridgeAxisCreate((ProSolid)model, fields[2][0] - 'x', width, &created_id, &reference_id);
+        if (result == PRO_TK_NO_ERROR) ReplyAdd(",\"axis_id\":%d", reference_id);
+    } else if (!strcmp(fields[0], "extrude") &&
+               (count == 4 || (count == 5 && ParseExtrudeDirection(fields[4], &extrude_direction))) &&
+               ParseInteger(fields[2], 1, &reference_id) &&
                ParseLength(fields[3], 0, &width)) {
-        result = BridgeExtrudeCreate((ProSolid)model, reference_id, width, &feature);
-    } else if (!strcmp(fields[0], "hole") && count == 6 && ParseInteger(fields[2], 1, &reference_id) &&
+        result = BridgeExtrudeCreate((ProSolid)model, reference_id, width, extrude_direction, &feature);
+    } else if (!strcmp(fields[0], "extrude_cut") && count == 5 && ParseInteger(fields[2], 1, &reference_id) &&
+               ParseLength(fields[3], 1, &depth) && depth >= 0.0 &&
+               ParseExtrudeDirection(fields[4], &extrude_direction)) {
+        result = BridgeExtrudeCutCreate((ProSolid)model, reference_id, depth, extrude_direction, &created_id);
+    } else if (!strcmp(fields[0], "revolve") && count == 6 && ParseInteger(fields[2], 1, &reference_id) &&
+               ParseInteger(fields[3], 1, &second_id) && ParseLength(fields[4], 0, &angle) && angle <= 360.0 &&
+               (!strcmp(fields[5], "solid") || !strcmp(fields[5], "surface"))) {
+        result = BridgeRevolveCreate((ProSolid)model, reference_id, second_id, angle,
+                                     !strcmp(fields[5], "surface"), &created_id);
+    } else if (!strcmp(fields[0], "sweep") && count == 6 &&
+               (!strcmp(fields[2], "curve") || !strcmp(fields[2], "edge")) &&
+               ParseInteger(fields[3], 1, &reference_id) && ParseLength(fields[4], 0, &diameter) &&
+               (!strcmp(fields[5], "solid") || !strcmp(fields[5], "surface"))) {
+        result = BridgeSweepCreate((ProSolid)model, reference_id, !strcmp(fields[2], "edge"), diameter,
+                                   !strcmp(fields[5], "surface"), &created_id);
+    } else if (!strcmp(fields[0], "fill_surface") && count == 3 && ParseInteger(fields[2], 1, &reference_id)) {
+        result = BridgeFillSurfaceCreate((ProSolid)model, reference_id, &created_id);
+    } else if (!strcmp(fields[0], "extrude_surface") && count == 4 && ParseInteger(fields[2], 1, &reference_id) &&
+               ParseLength(fields[3], 0, &depth)) {
+        result = BridgeExtrudeSurfaceCreate((ProSolid)model, reference_id, depth, &created_id);
+    } else if (!strcmp(fields[0], "hole") && count == 7 && ParseInteger(fields[2], 1, &reference_id) &&
                ParseLength(fields[3], 1, &width) && ParseLength(fields[4], 1, &height) &&
-               ParseLength(fields[5], 0, &diameter)) {
-        result = BridgeHoleCreate((ProSolid)model, reference_id, width, height, diameter, &feature);
+               ParseLength(fields[5], 0, &diameter) &&
+               (!strcmp(fields[6], "edge_offset") || !strcmp(fields[6], "datum_xy"))) {
+        result = BridgeHoleCreate((ProSolid)model, reference_id, width, height, diameter,
+                                  !strcmp(fields[6], "datum_xy"), &feature);
+    } else if (!strcmp(fields[0], "face_hole") && count == 7 && ParseInteger(fields[2], 1, &reference_id) &&
+               ParseLength(fields[3], 1, &center_u) && ParseLength(fields[4], 1, &center_v) &&
+               ParseLength(fields[5], 0, &diameter) && ParseLength(fields[6], 1, &depth) && depth >= 0.0) {
+        result = BridgeFaceHoleCreate((ProSolid)model, reference_id, center_u, center_v, diameter, depth, &feature);
+    } else if (!strcmp(fields[0], "slot") && count == 9 && ParseInteger(fields[2], 1, &reference_id) &&
+               ParseLength(fields[3], 1, &center_u) && ParseLength(fields[4], 1, &center_v) &&
+               ParseLength(fields[5], 0, &width) && ParseLength(fields[6], 0, &height) && width > height &&
+               ParseLength(fields[7], 1, &angle) && fabs(angle) <= 360.0 &&
+               ParseLength(fields[8], 1, &depth) && depth >= 0.0) {
+        result = BridgeSlotCutCreate((ProSolid)model, reference_id, center_u, center_v, width, height, angle, depth, &feature);
+    } else if (!strcmp(fields[0], "chamfer") && count == 4 && ParseInteger(fields[2], 1, &reference_id) &&
+               ParseLength(fields[3], 0, &width)) {
+        result = BridgeChamferCreate((ProSolid)model, reference_id, width, &created_id);
+    } else if (!strcmp(fields[0], "round") && count == 4 && ParseInteger(fields[2], 1, &reference_id) &&
+               ParseLength(fields[3], 0, &width)) {
+        result = BridgeRoundCreate((ProSolid)model, reference_id, width, &created_id);
+    } else if (!strcmp(fields[0], "circular_pattern") && count == 5 && ParseInteger(fields[2], 1, &reference_id) &&
+               ParseInteger(fields[3], 1, &second_id) && ParseInteger(fields[4], 2, &instance_count) && instance_count <= 100) {
+        result = BridgeCircularPatternCreate((ProSolid)model, reference_id, second_id, instance_count, &created_id);
+        if (result == PRO_TK_NO_ERROR) ReplyAdd(",\"seed_feature_id\":%d,\"pattern_count\":%d", reference_id, instance_count);
+    } else if (!strcmp(fields[0], "pattern_count") && count == 4 && ParseInteger(fields[2], 1, &reference_id) &&
+               ParseInteger(fields[3], 2, &instance_count) && instance_count <= 100) {
+        result = BridgeCircularPatternSetCount((ProSolid)model, reference_id, instance_count, &created_id);
+        if (result == PRO_TK_NO_ERROR) ReplyAdd(",\"seed_feature_id\":%d,\"pattern_count\":%d", reference_id, instance_count);
+    } else if (!strcmp(fields[0], "sheet_base") && count == 4 && ParseInteger(fields[2], 1, &reference_id) &&
+               ParseLength(fields[3], 0, &width)) {
+        result = BridgeSheetBaseCreate((ProSolid)model, reference_id, width, &created_id);
+    } else if (!strcmp(fields[0], "sheet_flange") && count == 6 && ParseInteger(fields[2], 1, &reference_id) &&
+               ParseLength(fields[3], 0, &height) && ParseLength(fields[4], 0, &angle) && angle < 180.0 &&
+               ParseLength(fields[5], 0, &width)) {
+        result = BridgeSheetFlangeCreate((ProSolid)model, reference_id, height, angle, width, &created_id);
+    } else if (!strcmp(fields[0], "sheet_flat") && count == 3 && ParseInteger(fields[2], 1, &reference_id)) {
+        result = BridgeSheetFlatPatternCreate((ProSolid)model, reference_id, &created_id);
     } else return PRO_TK_BAD_INPUTS;
     if (result == PRO_TK_NO_ERROR) {
         ProFeattype type;
-        ReplyAdd(",\"feature_id\":%d", feature.id);
-        if (ProFeatureTypeGet(&feature, &type) == PRO_TK_NO_ERROR) ReplyAdd(",\"type\":\"%s\"", FeatureType(type));
+        BridgeRefitCurrentView(model);
+        if (created_id) {
+            ReplyAdd(",\"feature_id\":%d", created_id);
+            if (ProFeatureInit((ProSolid)model, created_id, &feature) != PRO_TK_NO_ERROR) return result;
+        } else ReplyAdd(",\"feature_id\":%d", feature.id);
+        if (ProFeatureTypeGet(&feature, &type) == PRO_TK_NO_ERROR) {
+            ReplyAdd(",\"type\":\"%s\"", FeatureType(&feature, type));
+            if (type == PRO_FEAT_CURVE) ReplySketchFrame(&feature);
+        }
     }
     return result;
 }
@@ -509,12 +2039,19 @@ static void WriteResponse(const wchar_t *path, ProError result)
 {
     if (response_full) {
         result = ERR_OUTPUT_LIMIT;
-        BridgeSetStage("feature_tree_exceeds_response_limit");
+        BridgeSetStage("inspection_exceeds_response_limit");
     }
     if (result == PRO_TK_NO_ERROR) ReplyAdd("}\n");
     if (response_full || result != PRO_TK_NO_ERROR) {
+        wchar_t stage[_countof(current_stage)];
+
         ReplyReset();
-        ReplyAdd("{\"ok\":false,\"code\":%d,\"stage\":\"%s\"}\n", (int)result, current_stage);
+        ReplyAdd("{\"ok\":false,\"code\":%d,\"stage\":", (int)result);
+        if (!MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, current_stage, -1, stage, _countof(stage))) {
+            wcscpy_s(stage, _countof(stage), L"Creo TOOLKIT operation failed");
+        }
+        ReplyWideString(stage);
+        ReplyAdd("}\n");
     }
     WriteAtomic(path);
 }
@@ -544,6 +2081,7 @@ static ProError ProcessSessionRequest(char *request)
 {
     char *field_end, *digit;
     unsigned __int64 deadline, now;
+    ProError result;
     BridgeSetStage("request_expired_or_belongs_to_another_creo_session");
     if (strlen(request) < 47 || memcmp(request, session_epoch, 32) != 0 || request[32] != '\t')
         return ERR_STALE_REQUEST;
@@ -555,7 +2093,54 @@ static ProError ProcessSessionRequest(char *request)
     deadline = _strtoui64(request + 33, NULL, 10);
     now = CurrentUnixMilliseconds();
     if (deadline < now || deadline - now > 60000ULL) return ERR_STALE_REQUEST;
-    return Execute(field_end + 1);
+    result = Execute(field_end + 1);
+    if (result == DEFER_RELOAD) reload_deadline = deadline;
+    return result;
+}
+
+static ProError ContinueReload(void)
+{
+    ProPath saved_path;
+    ProMdl model;
+    ProError result;
+    int is_current;
+    int expired = GetTickCount() - reload_started >= RELOAD_WAIT_MS || CurrentUnixMilliseconds() >= reload_deadline;
+
+    if (expired && !reload_erase_requested) {
+        BridgeSetStage("reload_deadline_expired_before_erase");
+        return PRO_TK_E_BUSY;
+    }
+    BridgeSetStage("verify_model_erased_before_loading_from_disk");
+    result = ProMdlInit(reload_name, reload_type, &model);
+    if (result == PRO_TK_E_NOT_FOUND) {
+        ForgetManagedPart(reload_name, reload_type);
+        return reload_type == PRO_MDL_ASSEMBLY ? OpenAssembly(reload_name, 0) : OpenPart(reload_name, 0);
+    }
+    if (result != PRO_TK_NO_ERROR) return result;
+    if (model != reload_model) return PRO_TK_E_FOUND;
+    if (reload_erase_requested) return expired ? PRO_TK_E_BUSY : DEFER_RELOAD;
+
+    BridgeSetStage(reload_type == PRO_MDL_ASSEMBLY ? "verify_saved_assembly_is_inactive_before_erase" :
+        "verify_saved_part_is_inactive_before_erase");
+    result = IsCurrentPart(model, &is_current);
+    if (result != PRO_TK_NO_ERROR) return result;
+    if (is_current) return DEFER_RELOAD;
+
+    BridgeSetStage("ensure_saved_before_reload");
+    result = CheckCleanPart(model);
+    if (result != PRO_TK_NO_ERROR) return result;
+    BridgeSetStage(reload_type == PRO_MDL_ASSEMBLY ? "find_saved_assembly_in_session_models" :
+        "find_saved_part_in_session_models");
+    if (!FindSavedTarget(reload_name, reload_type, saved_path)) return PRO_TK_E_NOT_FOUND;
+    if (GetTickCount() - reload_started >= RELOAD_WAIT_MS || CurrentUnixMilliseconds() >= reload_deadline) {
+        BridgeSetStage("reload_deadline_expired_before_erase");
+        return PRO_TK_E_BUSY;
+    }
+    BridgeSetStage("erase_saved_model_before_reload");
+    result = ProMdlErase(model);
+    if (result != PRO_TK_NO_ERROR) return result;
+    reload_erase_requested = 1;
+    return DEFER_RELOAD;
 }
 
 static void ProcessQueue(void)
@@ -569,15 +2154,14 @@ static void ProcessQueue(void)
     size_t count;
     ProError result;
     if (reload_reply[0]) {
-        ProMdl erased;
         ReplyReset();
         ReplyAdd("{\"ok\":true");
         PartReply(reload_name);
-        BridgeSetStage("verify_model_erased_before_loading_from_disk");
-        result = ProMdlInit(reload_name, PRO_MDL_PART, &erased) == PRO_TK_NO_ERROR
-            ? PRO_TK_E_FOUND : OpenPart(reload_name, 0);
+        result = ContinueReload();
+        if (result == DEFER_RELOAD) return;
         WriteResponse(reload_reply, result);
         reload_reply[0] = L'\0';
+        reload_model = NULL;
         return;
     }
     if (!JoinPath(pattern, queue_path, L"*.req")) return;
@@ -634,6 +2218,7 @@ __declspec(dllexport) int user_initialize(int argc, char **argv, char *version,
     DWORD size;
     BYTE epoch_bytes[16];
     HCRYPTPROV provider = 0;
+    ProError result;
     int index;
     int creo_wchar_size;
     (void)argc;
@@ -655,6 +2240,12 @@ __declspec(dllexport) int user_initialize(int argc, char **argv, char *version,
         wcscpy_s(error, 80, L"Creo 2.0 metric part template is missing.");
         return PRO_TK_E_NOT_FOUND;
     }
+    size = GetEnvironmentVariableW(L"CREO2_BRIDGE_SHEET_TEMPLATE", sheet_template_path, PRO_PATH_SIZE);
+    if (size == 0 || size >= PRO_PATH_SIZE || GetFileAttributesW(sheet_template_path) == INVALID_FILE_ATTRIBUTES)
+        sheet_template_path[0] = L'\0';
+    size = GetEnvironmentVariableW(L"CREO2_BRIDGE_ASM_TEMPLATE", assembly_template_path, PRO_PATH_SIZE);
+    if (size == 0 || size >= PRO_PATH_SIZE || GetFileAttributesW(assembly_template_path) == INVALID_FILE_ATTRIBUTES)
+        assembly_template_path[0] = L'\0';
     wire_locale = _create_locale(LC_NUMERIC, "C");
     if (!wire_locale) return PRO_TK_GENERAL_ERROR;
     if (!CryptAcquireContextW(&provider, NULL, NULL, PROV_RSA_FULL, CRYPT_VERIFYCONTEXT | CRYPT_SILENT) ||
@@ -668,13 +2259,26 @@ __declspec(dllexport) int user_initialize(int argc, char **argv, char *version,
     CryptReleaseContext(provider, 0);
     for (index = 0; index < (int)sizeof(epoch_bytes); ++index)
         sprintf_s(session_epoch + index * 2, 3, "%02x", (unsigned)epoch_bytes[index]);
+    result = ProNotificationSet(PRO_MDL_ERASE_POST_ALL, (ProFunction)PartErased);
+    if (result == PRO_TK_NO_ERROR) {
+        result = ProNotificationSet(PRO_MDL_RENAME_POST, (ProFunction)PartRenamed);
+        if (result != PRO_TK_NO_ERROR) ProNotificationUnset(PRO_MDL_ERASE_POST_ALL);
+    }
+    if (result != PRO_TK_NO_ERROR) {
+        _free_locale(wire_locale);
+        wire_locale = NULL;
+        wcscpy_s(error, 80, L"Cannot monitor Creo model erases and renames.");
+        return result;
+    }
     timer_id = SetTimer(NULL, 0, 220, PollQueue);
     ReplyReset();
-    ReplyAdd("{\"pid\":%lu,\"protocol\":2,\"epoch\":\"%s\"}\n",
-             (unsigned long)GetCurrentProcessId(), session_epoch);
+    ReplyAdd("{\"pid\":%lu,\"protocol\":%d,\"bridge_version\":\"%s\",\"epoch\":\"%s\"}\n",
+             (unsigned long)GetCurrentProcessId(), BRIDGE_PROTOCOL, BRIDGE_VERSION, session_epoch);
     if (!timer_id || !WriteAtomic(ready_path)) {
         if (timer_id) KillTimer(NULL, timer_id);
         timer_id = 0;
+        ProNotificationUnset(PRO_MDL_RENAME_POST);
+        ProNotificationUnset(PRO_MDL_ERASE_POST_ALL);
         _free_locale(wire_locale);
         wire_locale = NULL;
         wcscpy_s(error, 80, L"Cannot open the Creo 2.0 MCP session folder.");
@@ -686,6 +2290,13 @@ __declspec(dllexport) int user_initialize(int argc, char **argv, char *version,
 __declspec(dllexport) void user_terminate(void)
 {
     if (timer_id) KillTimer(NULL, timer_id);
+    ProNotificationUnset(PRO_MDL_RENAME_POST);
+    ProNotificationUnset(PRO_MDL_ERASE_POST_ALL);
+    while (managed_parts != NULL) {
+        ManagedPart *entry = managed_parts;
+        managed_parts = entry->next;
+        free(entry);
+    }
     if (ready_path[0]) DeleteFileW(ready_path);
     if (wire_locale) _free_locale(wire_locale);
 }
