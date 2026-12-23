@@ -7,6 +7,7 @@ import { fileURLToPath } from 'node:url';
 const base = dirname(fileURLToPath(import.meta.url));
 const server = spawn(process.execPath, [join(base, 'server.mjs'), ...process.argv.slice(2)], {
   stdio: ['pipe', 'pipe', 'inherit'], windowsHide: true,
+  env: { ...process.env, CREO2_DESKTOP_READ: '0' },
 });
 const lines = createInterface({ input: server.stdout });
 const pending = new Map();
@@ -1000,9 +1001,9 @@ function assertAssemblyRotationZ(component, angle_deg) {
 }
 
 async function verifyAssembly() {
-  const baseModel = `agent_asm_base_${Date.now().toString(36)}`;
+  const baseModel = `agent-asm-base-${Date.now().toString(36)}`;
   const movingModel = `agent_asm_moving_${Date.now().toString(36)}`;
-  const assembly = `agent_asm_${Date.now().toString(36)}`;
+  const assembly = `agent-asm-${Date.now().toString(36)}`;
 
   await call('creo_new_part', { name: baseModel });
   const baseSketch = await call('creo_rectangle_sketch', { model: baseModel, width_mm: 20, height_mm: 20 });
@@ -1287,7 +1288,7 @@ try {
     protocolVersion: '2024-11-05', capabilities: {}, clientInfo: { name: 'creo2-smoke', version: '1.0.0' },
   });
   assert.equal(setup.protocolVersion, '2024-11-05');
-  assert.equal(setup.serverInfo.version, '1.7.1');
+  assert.equal(setup.serverInfo.version, '1.7.2');
   server.stdin.write('{"jsonrpc":"2.0","method":"notifications/initialized"}\n');
   const available = await rpc('tools/list');
   for (const name of ['creo_status', 'creo_new_part', 'creo_rectangle_sketch', 'creo_extrude', 'creo_through_hole', 'creo_hole',
@@ -1302,6 +1303,16 @@ try {
     assert.ok(available.tools.some(tool => tool.name === name), name);
   }
   assert.equal(available.tools.length, 42);
+  const fields = name => available.tools.find(tool => tool.name === name).inputSchema.properties;
+  const hyphenated = 'ASM-FIXTURE-B-20261218';
+  for (const field of [fields('creo_assembly_inspect').assembly, fields('creo_assembly_bom').assembly,
+    fields('creo_assembly_add_component').component, fields('creo_inspect').model, fields('creo_new_part').name]) {
+    assert.match(hyphenated, new RegExp(field.pattern));
+  }
+  for (const assembly of ['-fixture', 'a'.repeat(31), 'a-b.asm', 'a-b/part', 'a-b\n', 'LPT2', 'CON']) {
+    await expectError('creo_assembly_bom', { assembly }, /non-reserved/i);
+  }
+  await expectError('creo_assembly_show_exploded_view', { assembly: hyphenated, name: 'bad-view' }, /name must match/i);
   await expectError('creo_new_part', { name: '../escape' }, /name/i);
   await expectError('creo_new_part', { name: 'mmns_part_solid' }, /non-reserved/i);
   await expectError('creo_new_part', { name: 'mmns_part_sheetmetal' }, /non-reserved/i);
@@ -1363,18 +1374,18 @@ try {
 
   const status = await call('creo_status');
   const assemblyOnly = process.env.CREO2_ASSEMBLY_ONLY === '1';
-  if (!status.connected && process.env.CREO2_LIVE_TEST !== '1' && !assemblyOnly) {
+  if (process.env.CREO2_LIVE_TEST !== '1' && !assemblyOnly) {
     console.log('MCP handshake, tool list and validation passed. Live modeling skipped.');
   } else if (assemblyOnly) {
     assert.equal(status.connected, true, JSON.stringify(status));
     assert.equal(status.protocol, 9);
-    assert.equal(status.bridge_version, '1.7.1');
+    assert.equal(status.bridge_version, '1.7.2');
     await verifyAssembly();
     await verifyExtendedAssembly();
   } else {
     assert.equal(status.connected, true, JSON.stringify(status));
     assert.equal(status.protocol, 9);
-    assert.equal(status.bridge_version, '1.7.1');
+    assert.equal(status.bridge_version, '1.7.2');
     const bracket = await verifyPlanarBracket();
     await verifyPlanarHoles(bracket);
     await verifyFaceHolePattern();

@@ -12,7 +12,7 @@ if (Test-Path -LiteralPath $readyPath) {
     $ready = Get-Content -LiteralPath $readyPath -Encoding UTF8 -Raw | ConvertFrom-Json -ErrorAction SilentlyContinue
     if ($ready.pid -gt 0 -and
         (Get-Process -Id $ready.pid -ErrorAction SilentlyContinue | Where-Object ProcessName -eq xtop)) {
-        if ($ready.protocol -ne 9 -or $ready.bridge_version -ne '1.7.1') {
+        if ($ready.protocol -ne 9 -or $ready.bridge_version -ne '1.7.2') {
             throw "Save and exit the older Creo MCP session in $sessionPath before upgrading it."
         }
         Write-Output "Creo 2.0 MCP is already running in $sessionPath."

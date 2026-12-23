@@ -43,7 +43,7 @@
 #define REQUEST_SIZE 16384
 #define RESPONSE_SIZE 262144
 #define BRIDGE_PROTOCOL 9
-#define BRIDGE_VERSION "1.7.1"
+#define BRIDGE_VERSION "1.7.2"
 #define CONSTRAINT_FIELDS 9
 #define EXPLODE_MOVE_FIELDS 4
 #define REQUEST_FIELDS (3 + BRIDGE_MAX_CONSTRAINTS * CONSTRAINT_FIELDS)
@@ -176,14 +176,15 @@ static int WriteAtomic(const wchar_t *destination)
     return written;
 }
 
-static int ParseIdentifier(const char *text, ProName name)
+static int ParseIdentifier(const char *text, ProName name, int allow_hyphen)
 {
     size_t index;
     size_t count = strlen(text);
     if (!count || count > 30 || text[0] < 'a' || text[0] > 'z') return 0;
     for (index = 0; index < count; ++index) {
         if (!(text[index] >= 'a' && text[index] <= 'z') &&
-            !(text[index] >= '0' && text[index] <= '9') && text[index] != '_') return 0;
+            !(text[index] >= '0' && text[index] <= '9') && text[index] != '_' &&
+            !(allow_hyphen && text[index] == '-')) return 0;
         name[index] = (wchar_t)text[index];
     }
     name[count] = L'\0';
@@ -192,7 +193,7 @@ static int ParseIdentifier(const char *text, ProName name)
 
 static int ParseName(const char *text, ProName name)
 {
-    if (!ParseIdentifier(text, name)) return 0;
+    if (!ParseIdentifier(text, name, 1)) return 0;
     if (!strcmp(text, "con") || !strcmp(text, "prn") || !strcmp(text, "aux") ||
         !strcmp(text, "nul") || !strcmp(text, "mmns_part_solid") || !strcmp(text, "mmns_part_sheetmetal")) return 0;
     return strlen(text) != 4 || (strncmp(text, "com", 3) && strncmp(text, "lpt", 3)) ||
@@ -1832,10 +1833,10 @@ static ProError ExecuteAssembly(ProName name, char **fields, size_t count)
         return SetAssemblyConstraints((ProAssembly)model, component_id, fields + 3, count - 3);
     if (!strcmp(command, "assembly_bom") && count == 2) return InspectAssemblyBom((ProAssembly)model);
     if (!strcmp(command, "assembly_interference") && count == 2) return InspectAssemblyInterference((ProAssembly)model);
-    if (!strcmp(command, "assembly_explode_create") && count > 5 && ParseIdentifier(fields[2], sub_name) &&
+    if (!strcmp(command, "assembly_explode_create") && count > 5 && ParseIdentifier(fields[2], sub_name, 0) &&
         ParseBoolean(fields[3], &replace) && ParseBoolean(fields[4], &activate))
         return CreateAssemblyExplodedView((ProAssembly)model, sub_name, fields + 5, count - 5, replace, activate);
-    if (!strcmp(command, "assembly_explode_show") && count == 3 && ParseIdentifier(fields[2], sub_name))
+    if (!strcmp(command, "assembly_explode_show") && count == 3 && ParseIdentifier(fields[2], sub_name, 0))
         return BridgeAssemblyExplodeShow((ProAssembly)model, sub_name);
     if (!strcmp(command, "assembly_unexplode") && count == 2) return BridgeAssemblyUnexplode((ProAssembly)model);
     if (!strcmp(command, "assembly_explode_views") && count == 2) return InspectAssemblyExplodedViews((ProAssembly)model);
@@ -2035,14 +2036,14 @@ static ProError Execute(char *request)
     return result;
 }
 
-static void WriteResponse(const wchar_t *path, ProError result)
+static void FinishResponse(ProError result)
 {
+    if (result == PRO_TK_NO_ERROR) ReplyAdd("}\n");
     if (response_full) {
         result = ERR_OUTPUT_LIMIT;
         BridgeSetStage("inspection_exceeds_response_limit");
     }
-    if (result == PRO_TK_NO_ERROR) ReplyAdd("}\n");
-    if (response_full || result != PRO_TK_NO_ERROR) {
+    if (result != PRO_TK_NO_ERROR) {
         wchar_t stage[_countof(current_stage)];
 
         ReplyReset();
@@ -2053,7 +2054,52 @@ static void WriteResponse(const wchar_t *path, ProError result)
         ReplyWideString(stage);
         ReplyAdd("}\n");
     }
+}
+
+static void WriteResponse(const wchar_t *path, ProError result)
+{
+    FinishResponse(result);
     WriteAtomic(path);
+}
+
+static ProError ReadDesktopModel(const char *command, const char *argument)
+{
+    ProMdl model;
+    ProName name;
+    ProMdlType type;
+    ProError result;
+    if (!strcmp(command, "status") && !argument) {
+        ReplyAdd(",\"reader_version\":\"%s\",\"creo_version\":\"2.0 M250\"", BRIDGE_VERSION);
+        if (ProMdlCurrentGet(&model) == PRO_TK_NO_ERROR && ProMdlNameGet(model, name) == PRO_TK_NO_ERROR) {
+            PartReply(name);
+            if (ProMdlTypeGet(model, &type) == PRO_TK_NO_ERROR)
+                ReplyAdd(",\"model_type\":\"%s\"", ModelTypeName(type));
+        }
+        return PRO_TK_NO_ERROR;
+    }
+    BridgeSetStage("validate_desktop_read_request");
+    if ((strcmp(command, "assembly_inspect") && strcmp(command, "assembly_bom")) ||
+        !argument || !ParseName(argument, name)) return PRO_TK_BAD_INPUTS;
+    BridgeSetStage("find_loaded_desktop_assembly");
+    result = ProMdlInit(name, PRO_MDL_ASSEMBLY, &model);
+    if (result != PRO_TK_NO_ERROR) return result;
+    result = ConfirmMetric(model);
+    if (result != PRO_TK_NO_ERROR) return result;
+    PartReply(name);
+    if (!strcmp(command, "assembly_inspect")) return InspectAssembly(model);
+    return InspectAssemblyBom((ProAssembly)model);
+}
+
+const char *BridgeDesktopRead(const char *command, const char *argument)
+{
+    wire_locale = _create_locale(LC_NUMERIC, "C");
+    if (!wire_locale) return "{\"ok\":false,\"stage\":\"initialize_reader_locale\"}\n";
+    ReplyReset();
+    ReplyAdd("{\"ok\":true");
+    FinishResponse(ReadDesktopModel(command, argument));
+    _free_locale(wire_locale);
+    wire_locale = NULL;
+    return response;
 }
 
 static int ValidRequestName(const wchar_t *name)
@@ -2212,8 +2258,7 @@ static VOID CALLBACK PollQueue(HWND window, UINT message, UINT_PTR id, DWORD ela
     busy = 0;
 }
 
-__declspec(dllexport) int user_initialize(int argc, char **argv, char *version,
-                                          char *build, wchar_t error[80])
+int BridgeInitialize(int argc, char **argv, char *version, char *build, wchar_t error[80])
 {
     DWORD size;
     BYTE epoch_bytes[16];
@@ -2287,7 +2332,7 @@ __declspec(dllexport) int user_initialize(int argc, char **argv, char *version,
     return PRO_TK_NO_ERROR;
 }
 
-__declspec(dllexport) void user_terminate(void)
+void BridgeTerminate(void)
 {
     if (timer_id) KillTimer(NULL, timer_id);
     ProNotificationUnset(PRO_MDL_RENAME_POST);

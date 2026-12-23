@@ -2,9 +2,10 @@
 
 这个项目把 Creo Parametric 2.0 M250（64 位）接入 MCP。Codex 或其他 MCP 客户端通过标准输入输出连接 `server.mjs`，Node.js 服务把请求写入会话队列，Creo 进程中的 C TOOLKIT 插件读取队列并创建原生特征。生成的 `.prt` 和 `.asm` 保留可编辑的 Creo 特征树，装配文件还可保存组件放置约束和命名爆炸视图。
 
-当前 MCP 版本为 **1.7.1**，桥接协议为 **9**，提供 **42 个工具**，覆盖草图、实体、曲面、钣金、尺寸修改，以及装配约束、BOM、实体干涉和命名爆炸视图。
+当前 MCP 版本为 **1.7.2**，桥接协议为 **9**。专用 Creo 会话提供 **42 个工具**，覆盖草图、实体、曲面、钣金、尺寸修改，以及装配约束、BOM、实体干涉和命名爆炸视图。通过桌面图标打开的 Creo 也能直接读取已加载的装配树和 BOM。
 
 - [快速开始](#快速开始)
+- [读取普通窗口的装配](#读取普通窗口的装配)
 - [界面语言与视图](#界面语言与视图)
 - [当前 MCP 接口](#当前-mcp-接口)
 - [连接排查](#连接排查)
@@ -26,37 +27,50 @@
 .\build.ps1
 ```
 
-构建生成 `bin/creo2_agent.dll`。如果依赖安装在其他位置，可以给 `build.ps1` 指定 `-CreoRoot`、`-VisualCpp`、`-VisualCppHeaders` 和 `-WindowsSdk`，也可以用 `-ToolRoot` 指向脚本支持的 VC++ 2010 和 Windows SDK 7.1 解包目录。若改用其他 Creo 安装路径，启动时也要传入对应的 `-CreoRoot`。
+构建生成专用会话插件 `bin/creo2_agent.dll` 和桌面只读程序 `bin/creo2_reader.exe`。需要安装 M250 TOOLKIT 的 `protk_dll.lib`、`protoolkit.lib` 和 `pt_asynchronous.lib`。如果依赖安装在其他位置，可以给 `build.ps1` 指定 `-CreoRoot`、`-VisualCpp`、`-VisualCppHeaders` 和 `-WindowsSdk`，也可以用 `-ToolRoot` 指向脚本支持的 VC++ 2010 和 Windows SDK 7.1 解包目录。若改用其他 Creo 安装路径，启动时也要传入对应的 `-CreoRoot`。
 
 ### 首次注册
 
-在同一个 PowerShell 中，用同一个会话目录启动 Creo 并注册 MCP。可以将示例的 `session` 换成任意符合上述路径要求的本地目录。
+在同一个 PowerShell 中注册 MCP。可以将示例的 `session` 换成任意符合上述路径要求的本地目录。
 
 ```powershell
 $nodeRuntime = (Get-Command node).Source
 $serverFile = (Resolve-Path .\server.mjs).Path
 $sessionDirectory = Join-Path (Get-Location).Path 'session'
-.\start-creo.ps1 -Session $sessionDirectory
 codex mcp add creo2-m250 -- $nodeRuntime $serverFile --session $sessionDirectory
 ```
 
-普通 Creo 已打开时，在启动命令末尾加 `-AllowParallel`。其他 MCP 客户端也可使用同样的 Node.js 命令和参数注册本地 `stdio` 服务。
+只读已有装配时，直接按[读取普通窗口的装配](#读取普通窗口的装配)操作。其他 MCP 客户端也可使用同样的 Node.js 命令和参数注册本地 `stdio` 服务。
 
-### 复用已有注册
+### 启动建模会话
 
-已通过上述方式注册时，按 `--session` 指向的目录启动专用会话即可。下面的命令适用于 `node <server.mjs> --session <目录>` 格式的注册。
+需要建模时，按 `--session` 指向的目录启动专用会话。下面的命令适用于 `node <server.mjs> --session <目录>` 格式的注册。
 
 ```powershell
 $registration = codex mcp get creo2-m250 --json | ConvertFrom-Json
 $sessionDirectory = $registration.transport.args[2]
-.\start-creo.ps1 -Session $sessionDirectory -AllowParallel
+.\start-creo.ps1 -Session $sessionDirectory
 ```
+
+普通 Creo 已打开时，可在启动命令末尾加 `-AllowParallel`。专用会话在线期间，MCP 优先访问该会话中的模型。
 
 ### 确认连接
 
-在 Codex 中让 Agent 调用 `creo_status`。当返回 `connected: true`、`protocol: 9` 和 `bridge_version: "1.7.1"` 时，可以发出以下建模请求。
+在 Codex 中让 Agent 调用 `creo_status`。当返回 `connected: true`、`mode: "dedicated"`、`protocol: 9` 和 `bridge_version: "1.7.2"` 时，可以发出以下建模请求。
 
 > 用 `creo2-m250` 新建 `plate_01`。在 XY 平面画一个 100 × 60 mm 的矩形，向 +Z 拉伸 12 mm。在顶面 X=12、Y=−8 mm 处创建 Ø8 mm 通孔。保存原生零件，并列出草图、拉伸和孔三个特征。
+
+## 读取普通窗口的装配
+
+在普通 Creo 2.0 M250 中打开毫米制装配。让 Agent 调用 `creo_status`，确认 `connected: true`、`mode: "desktop_read_only"` 和 `read_only: true`。此时可用工具见 `available_tools`。例如可以发出以下请求。
+
+> 用 `creo_assembly_inspect` 和 `creo_assembly_bom` 读取已打开的 `ASM-FIXTURE-B-01`，核对顶层组件的位姿和 BOM 的实例路径，分别统计活动和抑制实例。
+
+- 模型名不带目录、`.asm`、`.prt` 或版本号。首字符为英文字母，总长 1 到 30 个字符，后续允许英文字母、数字、`_`、`-`。保留名称仍受限制。爆炸视图名仍只允许英文字母、数字和下划线。
+- 专用插件优先。仅在 `ready.json` 缺失或记录的进程已退出时，上述两个装配查询与 `creo_status` 才尝试连接本机当前用户的 Creo。每次查询独立连接并断开，多个会话同时匹配时停止选择。专用会话协议不兼容、请求超时或执行失败时不会转发或重试。
+- 普通窗口只读取内存中已加载的模型，包括尚未保存的状态。查询不会从磁盘打开文件、保存、再生、切换窗口或修改模型。若某个组件的 `position` 为 `null`，可用其特征 ID 匹配 BOM 中的单层 `path`，检查 `status` 和 `available`。`status: 5` 表示该实例已被抑制。
+- 建模、保存、约束、干涉及其余工具仍需要专用会话。可设置 MCP 进程环境变量 `CREO2_DESKTOP_READ=0` 关闭普通窗口读取。Creo 装在非默认路径时，将 MCP 环境变量 `PRO_COMM_MSG_EXE` 设为该安装下的 `Common Files\M250\x86e_win64\obj\pro_comm_msg.exe` 完整路径。
+- 更新后在新启动的 MCP 服务中检查 `reader_version` 或 `bridge_version`。若已有聊天仍沿用旧工具定义，重启 Codex 即可重新加载服务。普通 Creo 窗口可以保持打开。
 
 ## 界面语言与视图
 
@@ -71,7 +85,9 @@ $sessionDirectory = $registration.transport.args[2]
 | 提示 | 处理方式 |
 | --- | --- |
 | `The Creo bridge is not running in this session` | 核对 Creo 启动命令的 `-Session` 和 MCP 注册的 `--session`。确认该目录中出现了 `ready.json`，也可在 `models` 下最新的 `trail.txt.*` 中检查 `Creo2_MCP` 的初始化。 |
-| `The Creo bridge PID … is unavailable` | `ready.json` 记录的 Creo 进程已退出。按同一会话目录重新启动，插件会写出新的 `ready.json`。 |
+| `The Creo bridge PID … is unavailable` | 专用会话进程已退出。若 `connected: true` 且 `mode: "desktop_read_only"`，可继续读取装配。需要建模时按同一会话目录启动专用 Creo，插件会写出新的 `ready.json`。请勿手工替换 PID。 |
+| `Multiple Creo sessions matched` | 检测到多个匹配会话。确认目标会话，保留一个需要读取的 Creo 实例，或使用指定目录的专用会话。 |
+| `Build bin/creo2_reader.exe` | 用当前版本的 `build.ps1` 编译，确认脚本所在目录下存在 `bin/creo2_reader.exe`。 |
 | `Incompatible Creo bridge session` | 核对 `ready.json` 中的 `protocol` 和 `bridge_version`。若插件仍是旧版，保存并退出专用 Creo，再构建和启动。若新版插件在线而旧聊天仍报错，重启 Codex 以重新加载 MCP 服务。 |
 | Creo 请求超时 | 检查专用 Creo 窗口是否有对话框在等待处理。若超时前发出的是建模请求，先检查特征树，再决定是否重试。 |
 
@@ -81,7 +97,7 @@ $sessionDirectory = $registration.transport.args[2]
 
 | 工具 | 用途 |
 | --- | --- |
-| `creo_status` | 确认 Creo 会话在线，报告 `connected`、`pid`、`protocol` 和 `bridge_version` |
+| `creo_status` | 确认 Creo 会话在线，报告 `connected`、`mode` 和 `read_only`。专用会话报告 `pid`、`protocol` 和 `bridge_version`，普通窗口报告 `reader_version` 和 `available_tools` |
 | `creo_new_part` | 新建毫米制零件。默认 `part_type: "solid"`，钣金件用 `part_type: "sheet_metal"` |
 | `creo_new_assembly` | 新建毫米制原生设计装配 |
 | `creo_assembly_add_component` | 将已有零件或子装配按初始平移和 XYZ 欧拉旋转放入装配，可将组件固定 |
@@ -273,6 +289,7 @@ $sessionDirectory = $registration.transport.args[2]
 
 项目使用 Creo 2.0 M250 C TOOLKIT 的原生 API 创建特征。
 
+- `reader.cpp` 用 `ProEngineerConnect` 连接唯一匹配的本机 Creo，核对版本，用 `ProMdlInit` 按名称定位已加载的装配，读取后调用 `ProEngineerDisconnect`。
 - 会话和文件：`ProMdlLoad`、`ProMdlCopy`、`ProMdlSave`、`ProMdlErase`、`ProMdlInit`。
 - 特征树：`ProFeatureWithoptionsCreate`、`ProFeatureWithoptionsRedefine`、`ProFeatureElemtreeExtract`、`ProFeatureParentsGet`、`ProFeatureDimensionVisit`。
 - 草图和尺寸：`ProSectionEntityAdd`、`ProSectionConstraintCreate`、`ProSecdimCreate`、`ProSecdimValueSet`、`ProSectionRegenerate`、`ProDimensionValueSet`。
@@ -299,7 +316,15 @@ MCP 负责传输请求和校验工具参数。Creo TOOLKIT 在 Creo 进程内生
 ```powershell
 node --check .\server.mjs
 node --check .\smoke.mjs
+node --test .\desktop-read.test.mjs
 node .\smoke.mjs --session (Join-Path ([IO.Path]::GetTempPath()) ([guid]::NewGuid().ToString()))
+```
+
+如需只读实机验证，在单个普通 Creo 会话打开装配，替换下面的示例名。测试在临时目录模拟过期的会话记录，对比装配树顶层组件和 BOM 路径。建模测试 `smoke.mjs` 始终关闭普通窗口读取，仅在显式设置实机测试变量时创建模型。
+
+```powershell
+$env:CREO2_READ_ASSEMBLY = 'ASM-FIXTURE-B-01'
+try { node --test .\desktop-read.test.mjs } finally { Remove-Item Env:\CREO2_READ_ASSEMBLY }
 ```
 
 启动专用 Creo 会话后，可以运行实机测试。它会在会话的 `models` 目录创建并保存实体、曲面、钣金和装配样件，检查特征、尺寸、约束和保存重开。下面使用仓库的默认会话目录。自定义会话时，把 `$sessionDirectory` 改为启动 Creo 时指定的目录。

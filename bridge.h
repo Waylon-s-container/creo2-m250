@@ -7,6 +7,8 @@
 #include <ProAsmcomp.h>
 #include <ProAsmcomppath.h>
 
+PRO_BEGIN_C_DECLS
+
 typedef struct BridgeSketchPlacement {
     int surface_id;
     int datum_plane_id;
@@ -20,6 +22,9 @@ typedef enum BridgeExtrudeDirection {
     BRIDGE_EXTRUDE_NEGATIVE_NORMAL
 } BridgeExtrudeDirection;
 
+int BridgeInitialize(int argc, char **argv, char *version, char *build, wchar_t error[80]);
+void BridgeTerminate(void);
+const char *BridgeDesktopRead(const char *command, const char *argument);
 void BridgeSetStage(const char *stage);
 void BridgeRefitCurrentView(ProMdl model);
 ProError BridgeSketchCreate(ProSolid solid, double width_mm, double height_mm,
@@ -192,5 +197,7 @@ ProError BridgeAssemblyExplodeShow(ProAssembly assembly, ProName name);
 ProError BridgeAssemblyUnexplode(ProAssembly assembly);
 ProError BridgeAssemblyExplodeViewsGet(ProAssembly assembly, BridgeExplodeViews *views);
 void BridgeAssemblyExplodeViewsFree(BridgeExplodeViews *views);
+
+PRO_END_C_DECLS
 
 #endif

@@ -1,9 +1,11 @@
+import { execFile } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
 import { readFile, readdir, rename, unlink, writeFile } from 'node:fs/promises';
 import { dirname, join, resolve } from 'node:path';
 import { createInterface } from 'node:readline';
 import { setTimeout as delay } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
+import { promisify } from 'node:util';
 
 const launchedFrom = dirname(fileURLToPath(import.meta.url));
 const options = process.argv.slice(2);
@@ -14,9 +16,13 @@ const session = resolve(options[1] || process.env.CREO2_BRIDGE_SESSION || join(l
 const queue = join(session, 'queue');
 const models = join(session, 'models');
 const bridgeProtocol = 9;
+const version = '1.7.2';
+const reader = join(launchedFrom, 'bin', 'creo2_reader.exe');
+const desktopCommands = ['status', 'assembly_inspect', 'assembly_bom'];
+const runFile = promisify(execFile);
 const mmLimit = 100_000;
 const idLimit = 2_147_483_647;
-const modelPattern = '^[A-Za-z][A-Za-z0-9_]{0,29}(?![\\s\\S])';
+const modelPattern = '^[A-Za-z][A-Za-z0-9_-]{0,29}(?![\\s\\S])';
 const reservedName = /^(con|prn|aux|nul|com[0-9]|lpt[0-9]|mmns_part_solid|mmns_part_sheetmetal)$/i;
 const nameField = { type: 'string', pattern: modelPattern, description: 'Creo model name without an extension.' };
 const sizeField = { type: 'number', exclusiveMinimum: 0, maximum: mmLimit };
@@ -43,7 +49,7 @@ const componentReference = { type: 'object', properties: geometryReference,
   required: ['kind', 'id'], additionalProperties: false };
 const assemblyReference = { ...componentReference,
   properties: { path: { ...componentPath, default: [] }, ...geometryReference } };
-const explodeNameField = { type: 'string', pattern: modelPattern,
+const explodeNameField = { type: 'string', pattern: '^[A-Za-z][A-Za-z0-9_]{0,29}(?![\\s\\S])',
   description: 'Native exploded view name, 1 to 30 ASCII letters, digits or underscores, starting with a letter.' };
 const constraintField = { type: 'object', properties: {
   type: { type: 'string', enum: ['mate', 'mate_offset', 'align', 'align_offset', 'insert', 'orient', 'csys'] },
@@ -79,7 +85,7 @@ function sketchTool(name, command, description, properties, required = Object.ke
 }
 
 const tools = [
-  tool('creo_status', 'status', 'Check the connection to the local Creo 2.0 M250 session.'),
+  tool('creo_status', 'status', 'Check the local Creo 2.0 M250 connection. Desktop read-only mode supports status, assembly inspection and BOM only.'),
   tool('creo_new_part', 'new', 'Create a millimeter Creo solid or sheet-metal part in the bridge session.',
     { name: nameField, part_type: { type: 'string', enum: ['solid', 'sheet_metal'], default: 'solid' } }, ['name']),
   tool('creo_new_assembly', 'new_assembly', 'Create a native metric Creo design assembly in the bridge session.',
@@ -239,7 +245,7 @@ function checkedValue(schema, value, key) {
     if (!schema.enum.includes(value)) throw new Error(`${key} must be one of ${schema.enum.join(', ')}.`);
   } else if (schema === nameField) {
     if (typeof value !== 'string' || !new RegExp(schema.pattern).test(value) || reservedName.test(value)) {
-      throw new Error(`${key} must be a non-reserved Creo name of 1 to 30 ASCII letters, digits or underscores, starting with a letter.`);
+      throw new Error(`${key} must be a non-reserved Creo name of 1 to 30 ASCII letters, digits, hyphens or underscores, starting with a letter.`);
     }
     return value.toLowerCase();
   } else if (schema.type === 'string') {
@@ -324,25 +330,94 @@ function argumentsFor(definition, rawArgs) {
   return fields;
 }
 
+class BridgeUnavailable extends Error {}
+
 async function readyRuntime() {
   let ready;
   try {
     ready = JSON.parse(await readFile(join(session, 'ready.json'), 'utf8'));
   } catch (error) {
-    if (error.code === 'ENOENT') throw new Error('The Creo bridge is not running in this session.');
+    if (error.code === 'ENOENT') throw new BridgeUnavailable('The Creo bridge is not running in this session.');
     if (error instanceof SyntaxError) throw new Error('The Creo bridge ready file is not valid JSON.');
     throw error;
   }
-  if (!isObject(ready) || ready.protocol !== bridgeProtocol || !Number.isInteger(ready.pid) || ready.pid <= 0 || ready.pid > idLimit ||
+  if (!isObject(ready) || !Number.isInteger(ready.protocol) || ready.protocol <= 0 ||
+      !Number.isInteger(ready.pid) || ready.pid <= 0 || ready.pid > idLimit ||
       typeof ready.epoch !== 'string' || ready.epoch.length !== 32 || /[^a-f0-9]/.test(ready.epoch)) {
     throw new Error('Incompatible Creo bridge session. Start Creo using the current MCP launcher.');
   }
   try {
     process.kill(ready.pid, 0);
   } catch (error) {
-    if (error.code !== 'EPERM') throw new Error(`The Creo bridge PID ${ready.pid} is unavailable.`);
+    if (error.code === 'ESRCH') throw new BridgeUnavailable(`The Creo bridge PID ${ready.pid} is unavailable.`);
+    throw error;
+  }
+  if (ready.protocol !== bridgeProtocol) {
+    throw new Error('Incompatible Creo bridge session. Start Creo using the current MCP launcher.');
   }
   return ready;
+}
+
+function desktopFailure({ stage, code }) {
+  if (stage === 'connect_desktop_creo') {
+    if (code === -36) return 'Multiple Creo sessions matched. No desktop session was selected.';
+    if (code === -48) return 'Check PRO_COMM_MSG_EXE for the Creo 2.0 M250 installation.';
+    return `Cannot connect to the local Creo desktop (TOOLKIT ${code}). Check that Creo is running and ready.`;
+  }
+  if (stage === 'verify_creo_2_m250') return 'The desktop reader requires Creo Parametric 2.0 M250.';
+  if (stage === 'find_loaded_desktop_assembly' && code === -4) return 'Open this assembly in the Creo desktop before reading it.';
+  if (code === -10002) return 'The assembly must use millimeters.';
+  return `Creo desktop read failed at ${stage} (TOOLKIT ${code}).`;
+}
+
+async function runDesktopRead(command, args, bridgeMessage) {
+  const comm = process.env.PRO_COMM_MSG_EXE || join(process.env.ProgramFiles || 'C:\\Program Files',
+    'PTC', 'Creo 2.0', 'Common Files', 'M250', 'x86e_win64', 'obj', 'pro_comm_msg.exe');
+  let stdout;
+  try {
+    ({ stdout } = await runFile(reader, [command, ...args], {
+      windowsHide: true, cwd: dirname(reader), timeout: 45_000,
+      env: { ...process.env, PRO_COMM_MSG_EXE: comm },
+    }));
+  } catch (error) {
+    if (error.code === 'ENOENT') throw new Error(`${bridgeMessage} Build bin/creo2_reader.exe with build.ps1 for desktop reads.`);
+    throw new Error(`${bridgeMessage} Creo desktop reader ${error.killed ? 'timed out' : `failed (${error.code})`}.`);
+  }
+  const prefix = 'CREO_MCP_RESULT ';
+  const records = stdout.split(/\r?\n/).filter(line => line.startsWith(prefix));
+  const response = records.length === 1 && JSON.parse(records[0].slice(prefix.length));
+  if (!isObject(response) || typeof response.ok !== 'boolean') throw new Error('Invalid Creo desktop reader response.');
+  if (!response.ok) response.message = desktopFailure(response);
+  if (command === 'status') {
+    response.bridge_message = bridgeMessage;
+    if (response.ok) response.available_tools = desktopCommands.map(name => `creo_${name}`);
+  }
+  return { ...response, mode: 'desktop_read_only', read_only: true };
+}
+
+async function dispatch(command, args) {
+  let ready;
+  try {
+    ready = await readyRuntime();
+  } catch (error) {
+    if (!(error instanceof BridgeUnavailable) || process.env.CREO2_DESKTOP_READ === '0') throw error;
+    if (!desktopCommands.includes(command)) {
+      throw new Error(`${error.message} This tool requires a dedicated Creo session started with start-creo.ps1.`);
+    }
+    return runDesktopRead(command, args, error.message);
+  }
+  if (ready.bridge_version !== version && (args[0]?.includes('-') ||
+      (command === 'assembly_add_component' && args[1].includes('-')))) {
+    throw new Error(`Hyphenated model names require the ${version} Creo bridge. Rebuild and restart the dedicated session.`);
+  }
+  const response = await runNative(ready, command, args, command === 'status' ? 3_000 : 45_000);
+  if (command === 'status' && response.ok) {
+    if (response.pid !== ready.pid || response.protocol !== ready.protocol) {
+      throw new Error('The Creo bridge restarted while checking the connection.');
+    }
+    return { ...response, mode: 'dedicated', read_only: false };
+  }
+  return response;
 }
 
 async function readResponse(filePath) {
@@ -423,21 +498,11 @@ async function callTool(params) {
     const entry = tools.find(candidate => candidate.definition.name === params.name);
     if (!entry) throw new Error(`Unknown tool: ${params.name}.`);
     const args = argumentsFor(entry.definition, Object.hasOwn(params, 'arguments') ? params.arguments : {});
-    if (entry.command === 'status') {
-      try {
-        const ready = await readyRuntime();
-        const status = await runNative(ready, 'status', [], 3_000);
-        if (!status.ok) return toolResult({ ...status, connected: false });
-        if (status.pid !== ready.pid || status.protocol !== ready.protocol) {
-          throw new Error('The Creo bridge restarted while checking the connection.');
-        }
-        return toolResult({ ...status, connected: true });
-      } catch (error) {
-        return toolResult({ connected: false, message: error.message });
-      }
-    }
-    const ready = await readyRuntime();
-    const response = await runNative(ready, entry.command, args, 45_000);
+    const response = await dispatch(entry.command, args).catch(error => {
+      if (entry.command !== 'status') throw error;
+      return { ok: false, message: error.message };
+    });
+    if (entry.command === 'status') return toolResult({ ...response, connected: response.ok });
     if (response.ok && entry.command === 'save') response.path = await savedPartPath(args[0]);
     if (response.ok && entry.command === 'save_assembly') response.path = await savedAssemblyPath(args[0]);
     return toolResult(response, !response.ok);
@@ -466,7 +531,7 @@ async function respond(message) {
       result = {
         protocolVersion: protocols.includes(params.protocolVersion) ? params.protocolVersion : protocols[0],
         capabilities: { tools: {} },
-        serverInfo: { name: 'creo2-m250', version: '1.7.1' },
+        serverInfo: { name: 'creo2-m250', version },
       };
       break;
     case 'ping':

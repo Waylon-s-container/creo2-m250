@@ -51,8 +51,10 @@ $sdkInclude = Join-Path $WindowsSdk 'Include'
 $sdkLibrary = Join-Path $WindowsSdk 'Lib\x64'
 $ptcToolkit = Join-Path $CreoRoot 'Common Files\M250\protoolkit'
 $ptcInclude = Join-Path $ptcToolkit 'includes'
-$ptcLibrary = Join-Path $ptcToolkit 'x86e_win64\obj\protk_dll.lib'
-foreach ($required in @($compiler,$linker,$sdkInclude,$sdkLibrary,$VisualCppHeaders,$ptcInclude,$ptcLibrary)) {
+$ptcLibDir = Join-Path $ptcToolkit 'x86e_win64\obj'
+$ptcLibrary = Join-Path $ptcLibDir 'protk_dll.lib'
+$readerLibs = @((Join-Path $ptcLibDir 'protoolkit.lib'), (Join-Path $ptcLibDir 'pt_asynchronous.lib'))
+foreach ($required in @($compiler,$linker,$sdkInclude,$sdkLibrary,$VisualCppHeaders,$ptcInclude,$ptcLibrary) + $readerLibs) {
     if (-not (Test-Path -LiteralPath $required)) { throw "Missing build dependency $required" }
 }
 
@@ -65,19 +67,30 @@ try {
     $env:INCLUDE = "$VisualCppHeaders;$sdkInclude"
     $env:LIB = "$(Join-Path $VisualCpp 'lib\amd64');$sdkLibrary"
     $env:PATH = "$compilerBin;$oldPath"
+    $flags = @('/nologo','/c','/MT','/O2','/Gy','/W4','/WX','/wd4127','/GS','/fp:precise','/DPRO_MACHINE=36','/DPRO_OS=4',"/I$ptcInclude")
     $objects = foreach ($module in @('bridge','assembly','assembly_inspect','assembly_constraints','assembly_analysis','assembly_explode','sketch','cut','revolve','sweep','surface','hole','slot','chamfer','round','pattern','sheet_base','sheet_bend')) {
         $source = Join-Path $PSScriptRoot "$module.c"
         $object = Join-Path $output "$module.obj"
-        & $compiler /nologo /c /MT /O2 /W4 /WX /wd4127 /GS /fp:precise /DPRO_MACHINE=36 /DPRO_OS=4 "/I$ptcInclude" "/Fo$object" $source | Out-Host
+        & $compiler @flags "/Fo$object" $source | Out-Host
         if ($LASTEXITCODE -ne 0) { throw "Creo TOOLKIT compilation failed for $module ($LASTEXITCODE)." }
         $object
     }
     $systemLibs = @('libcmt.lib','kernel32.lib','user32.lib','wsock32.lib','advapi32.lib','mpr.lib',
         'winspool.lib','netapi32.lib','psapi.lib','gdi32.lib','shell32.lib','comdlg32.lib','ole32.lib','ws2_32.lib')
     $dll = Join-Path $output 'creo2_agent.dll'
-    & $linker /nologo /dll /machine:amd64 /subsystem:console /debug:none "/out:$dll" @objects $ptcLibrary @systemLibs
+    $linkFlags = @('/nologo','/machine:amd64','/subsystem:console','/debug:none','/opt:ref')
+    $dllObject = Join-Path $output 'dll.obj'
+    & $compiler @flags "/Fo$dllObject" (Join-Path $PSScriptRoot 'dll.c')
+    if ($LASTEXITCODE -ne 0) { throw "Creo DLL compilation failed ($LASTEXITCODE)." }
+    & $linker @linkFlags /dll "/out:$dll" $dllObject @objects $ptcLibrary @systemLibs
     if ($LASTEXITCODE -ne 0) { throw "Creo TOOLKIT linking failed ($LASTEXITCODE)." }
-    Get-Item -LiteralPath $dll | Select-Object FullName,Length
+    $readerObject = Join-Path $output 'reader.obj'
+    $reader = Join-Path $output 'creo2_reader.exe'
+    & $compiler @flags "/Fo$readerObject" (Join-Path $PSScriptRoot 'reader.cpp')
+    if ($LASTEXITCODE -ne 0) { throw "Creo reader compilation failed ($LASTEXITCODE)." }
+    & $linker @linkFlags "/out:$reader" $readerObject @objects @readerLibs libcpmt.lib @systemLibs
+    if ($LASTEXITCODE -ne 0) { throw "Creo reader linking failed ($LASTEXITCODE)." }
+    Get-Item -LiteralPath $dll,$reader | Select-Object FullName,Length
 } finally {
     $env:INCLUDE = $oldInclude
     $env:LIB = $oldLibrary
