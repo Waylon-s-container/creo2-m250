@@ -24,7 +24,7 @@ static ProError VerifyRelease(void)
 
 int main(int argc, char **argv)
 {
-    if (argc != 2 && argc != 3) return ReportFailure("validate_desktop_read_request", PRO_TK_BAD_INPUTS);
+    if (argc < 2 || argc > 13) return ReportFailure("validate_desktop_read_request", PRO_TK_BAD_INPUTS);
     char local[] = "";
     ProProcessHandle connection;
     ProBoolean random = PRO_B_FALSE;
@@ -33,7 +33,7 @@ int main(int argc, char **argv)
 
     result = VerifyRelease();
     const char *reply = NULL;
-    if (result == PRO_TK_NO_ERROR) reply = BridgeDesktopRead(argv[1], argc == 3 ? argv[2] : NULL);
+    if (result == PRO_TK_NO_ERROR) reply = BridgeDesktopRead(argv + 1, (size_t)argc - 1);
     ProError closed = ProEngineerDisconnect(&connection, 3);
     if (result != PRO_TK_NO_ERROR) return ReportFailure("verify_creo_2_m250", result);
     if (closed != PRO_TK_NO_ERROR) return ReportFailure("disconnect_desktop_creo", closed);

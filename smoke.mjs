@@ -1000,6 +1000,107 @@ function assertAssemblyRotationZ(component, angle_deg) {
   near(position[1][1], Math.cos(angle));
 }
 
+function assertVector(actual, expected) {
+  assert.ok(Array.isArray(actual) && actual.length === expected.length, JSON.stringify(actual));
+  expected.forEach((value, index) => near(actual[index], value));
+}
+
+function assertFocus({ view }, follow, modes, zoomLimit = 10) {
+  assert.equal(view.code, 0, JSON.stringify(view));
+  assert.equal(view.follow, follow, JSON.stringify(view));
+  assert.ok(modes.includes(view.applied), JSON.stringify(view));
+  assert.ok(Number.isInteger(view.window_id) && view.window_id >= 0, JSON.stringify(view));
+  assert.ok(Number.isInteger(view.fallback_code) && Number.isInteger(view.activation_code), JSON.stringify(view));
+  assert.ok(Number.isFinite(view.zoom) && view.zoom >= 0 && view.zoom <= zoomLimit + 1e-6, JSON.stringify(view));
+}
+
+async function placeAndFocusComponents(assembly, baseModel, movingModel) {
+  const focus = options => call('creo_view_focus', { model: assembly, model_type: 'assembly', ...options });
+  const initial = await focus({ mode: 'refresh' });
+  assert.ok(['auto', 'fit', 'off'].includes(initial.view.follow), JSON.stringify(initial));
+  try {
+    assertFocus(await focus({ mode: 'refresh', follow: 'fit' }), 'fit', ['refresh']);
+    const fixed = await call('creo_assembly_add_component', { assembly, component: baseModel, fixed: true });
+    assertFocus(fixed, 'fit', ['fit']);
+    assertFocus(await focus({ follow: 'auto' }), 'auto', ['fit']);
+    const moved = await call('creo_assembly_add_component', {
+      assembly, component: movingModel,
+      translation_x_mm: 30, translation_y_mm: 40, translation_z_mm: 50,
+      rotation_z_deg: 90,
+    });
+    assertFocus(moved, 'auto', ['fit', 'feature'], 4);
+    assertFocus(await focus({ mode: 'feature', feature_id: moved.feature_id }), 'auto', ['fit', 'feature']);
+    return { fixed, moved };
+  } finally {
+    await focus({ follow: initial.view.follow });
+  }
+}
+
+function assertMass(result, volume, centroid) {
+  near(result.volume_mm3, volume);
+  near(result.mass_scale_to_kg, 1000);
+  assertVector(result.centroid_mm, centroid);
+  if (['unassigned', 'invalid'].includes(result.density_status)) {
+    for (const field of ['mass_kg', 'density_kg_per_mm3', 'cg_inertia_kg_mm2', 'origin_inertia_kg_mm2',
+      'principal_moments_kg_mm2', 'principal_axes']) assert.equal(result[field], null, field);
+    return;
+  }
+  assert.ok(['assigned', 'possible_default', 'unverified', 'assembly_unverified'].includes(result.density_status));
+  assert.ok(result.mass_kg > 0 && result.density_kg_per_mm3 > 0, JSON.stringify(result));
+  near(result.mass_kg / result.density_kg_per_mm3, volume);
+  assert.equal(result.principal_axes.length, 3);
+  for (const [index, axis] of result.principal_axes.entries()) {
+    near(dot(axis, axis), 1);
+    const inertia = result.cg_inertia_kg_mm2.map(row => dot(row, axis) / result.mass_kg);
+    assertVector(inertia, axis.map(value => value * result.principal_moments_kg_mm2[index] / result.mass_kg));
+  }
+}
+
+async function verifyComponentProperties(assembly, movingModel, componentId) {
+  const instance = { assembly, component_path: [componentId] };
+  const transform = await call('creo_component_transform', instance);
+  const coordinates = await call('creo_component_coordinates', instance);
+  const bounds = await call('creo_component_bounds', instance);
+  const component = await call('creo_component_mass_properties', instance);
+  for (const result of [transform, coordinates, bounds, component]) {
+    assert.deepEqual(result.component_path, instance.component_path);
+    assert.equal(result.component_model.toLowerCase(), movingModel);
+    assertAssemblyTranslation(result, [30, 40, 50]);
+    assertAssemblyRotationZ(result, 90);
+    assertVector(result.origin_mm, [30, 40, 50]);
+    assertVector(result.x_axis, [0, 1, 0]);
+    assertVector(result.y_axis, [-1, 0, 0]);
+    assertVector(result.z_axis, [0, 0, 1]);
+  }
+  assertVector(bounds.local_bounds_mm.min, [-5, -4, 0]);
+  assertVector(bounds.local_bounds_mm.max, [5, 4, 3]);
+  assertVector(bounds.bounds_mm.min, [26, 35, 50]);
+  assertVector(bounds.bounds_mm.max, [34, 45, 53]);
+  assertVector(bounds.size_mm, [8, 10, 3]);
+  const root = await call('creo_component_bounds', { assembly });
+  assert.deepEqual(root.component_path, []);
+  assert.equal(root.component_model.toLowerCase(), assembly);
+  assertVector(root.origin_mm, [0, 0, 0]);
+  for (const [axis, minimum] of [-10, -10, 0].entries()) {
+    assert.ok(root.bounds_mm.min[axis] <= minimum + 1e-6, JSON.stringify(root));
+    assert.ok(root.bounds_mm.max[axis] >= bounds.bounds_mm.max[axis] - 1e-6, JSON.stringify(root));
+  }
+  const part = await call('creo_part_mass_properties', { model: movingModel });
+  assertMass(part, 240, [0, 0, 1.5]);
+  assertMass(component, 240, [30, 40, 51.5]);
+  assertVector(component.local_centroid_mm, part.centroid_mm);
+  assert.equal(component.density_status, part.density_status);
+  if (part.mass_kg !== null) {
+    near(component.mass_kg / part.mass_kg, 1);
+    const diagonal = component.cg_inertia_kg_mm2.map((row, index) => row[index] / component.mass_kg);
+    assertVector(diagonal, [109 / 12, 73 / 12, 164 / 12]);
+    near(component.origin_inertia_kg_mm2[0][1] / component.mass_kg, -1200);
+  }
+  const total = await call('creo_assembly_mass_properties', { assembly });
+  assert.equal(total.density_status, 'assembly_unverified', JSON.stringify(total));
+  assertMass(total, 2240, [30 * 240 / 2240, 40 * 240 / 2240, (2000 * 2.5 + 240 * 51.5) / 2240]);
+}
+
 async function verifyAssembly() {
   const baseModel = `agent-asm-base-${Date.now().toString(36)}`;
   const movingModel = `agent_asm_moving_${Date.now().toString(36)}`;
@@ -1014,16 +1115,13 @@ async function verifyAssembly() {
   const movingSketch = await call('creo_rectangle_sketch', { model: movingModel, width_mm: 10, height_mm: 8 });
   const movingExtrude = await call('creo_extrude', { model: movingModel, sketch_id: movingSketch.feature_id, depth_mm: 3 });
   await call('creo_save_part', { model: movingModel });
+  const switchBack = await call('creo_view_focus', { model: baseModel, mode: 'fit', follow: 'auto' });
+  assertFocus(switchBack, 'auto', ['fit']);
+  assert.equal(switchBack.view.activation_code, 0);
+  assert.equal((await call('creo_status')).active_model?.toLowerCase(), baseModel);
 
   await call('creo_new_assembly', { name: assembly });
-  const fixed = await call('creo_assembly_add_component', {
-    assembly, component: baseModel, fixed: true,
-  });
-  const moved = await call('creo_assembly_add_component', {
-    assembly, component: movingModel,
-    translation_x_mm: 30, translation_y_mm: 40, translation_z_mm: 50,
-    rotation_z_deg: 90,
-  });
+  const { fixed, moved } = await placeAndFocusComponents(assembly, baseModel, movingModel);
   assert.equal(fixed.type, 'component', JSON.stringify(fixed));
   assert.equal(moved.type, 'component', JSON.stringify(moved));
   assert.ok(Number.isInteger(fixed.feature_id) && fixed.feature_id > 0, JSON.stringify(fixed));
@@ -1040,6 +1138,7 @@ async function verifyAssembly() {
   assertAssemblyTranslation(movedInfo, [30, 40, 50]);
   assert.equal(fixedInfo.fixed, true, JSON.stringify(fixedInfo));
   assertAssemblyRotationZ(movedInfo, 90);
+  await verifyComponentProperties(assembly, movingModel, moved.feature_id);
 
   const saved = await call('creo_save_assembly', { assembly });
   assert.match(saved.path, new RegExp(`${assembly}\\.asm(?:\\.\\d+)?$`, 'i'));
@@ -1102,6 +1201,85 @@ function verifyExplosion(view, name, moves) {
     assert.equal(stored.direction.length, 3, JSON.stringify(stored));
     translation.forEach((value, axis) => near(stored.direction[axis] * stored.value, value));
   }
+}
+
+async function verifyOccurrencePages(assembly, bom, baseModel, basePath, secondSubId) {
+  const first = await call('creo_assembly_tree', { assembly, limit: 2 });
+  assert.equal(first.next_offset, 2);
+  assert.equal(first.occurrences.length, 2);
+  const last = await call('creo_assembly_tree', { assembly, offset: first.next_offset, limit: 4 });
+  assert.equal(last.next_offset, null);
+  assert.equal(last.occurrences.length, 4);
+  for (const page of [first, last]) {
+    assert.equal(page.complete, true);
+    assert.equal(page.total, bom.occurrences.length);
+    for (const occurrence of page.occurrences) {
+      assert.equal(occurrence.status, 'active');
+      assert.equal(occurrence.available, true);
+      assert.equal(occurrence.position.length, 4);
+      assert.equal(occurrence.bounds_mm, undefined);
+      assert.equal(occurrence.mass_kg, undefined);
+    }
+  }
+  const all = [...first.occurrences, ...last.occurrences];
+  assert.deepEqual(all.map(item => item.path), bom.occurrences.map(item => item.path));
+  const search = options => call('creo_component_search', { assembly, ...options });
+  const filter = { query: 'BASE_', model_type: 'part', status: 'active', include_bounds: true, include_mass: true, limit: 1 };
+  const matches = await search(filter);
+  assert.equal(matches.total, 2);
+  assert.equal(matches.next_offset, 1);
+  const more = await search({ ...filter, offset: matches.next_offset });
+  assert.equal(more.total, 2);
+  assert.equal(more.next_offset, null);
+  const secondPath = [secondSubId, basePath[1]];
+  const bases = [...matches.occurrences, ...more.occurrences];
+  assert.deepEqual(bases.map(item => item.path), [basePath, secondPath]);
+  for (const [index, item] of bases.entries()) {
+    const x = index * 50;
+    assert.equal(item.model.toLowerCase(), baseModel);
+    assert.equal(item.model_type, 'part');
+    assertAssemblyTranslation(item, [x, 0, 0]);
+    assertVector(item.bounds_mm.min, [x - 10, -10, 0]);
+    assertVector(item.bounds_mm.max, [x + 10, 10, 5]);
+    assertVector(item.size_mm, [20, 20, 5]);
+    near(item.volume_mm3, 2000 - 5 * Math.PI * 1.5 ** 2);
+    assertVector(item.centroid_mm, item.local_centroid_mm.map((value, axis) => value + (axis === 0 ? x : 0)));
+  }
+  assertVector(bases[1].local_centroid_mm, bases[0].local_centroid_mm);
+  const nested = await call('creo_component_transform', { assembly, component_path: secondPath });
+  assert.deepEqual(nested.component_path, secondPath);
+  assertVector(nested.origin_mm, [50, 0, 0]);
+  assert.deepEqual(nested.position, bases[1].position);
+  const descendants = await search({ under_path: [secondSubId], model_type: 'part' });
+  assert.equal(descendants.total, 1);
+  assert.deepEqual(descendants.occurrences[0].path, secondPath);
+  assert.equal((await search({ model_type: 'assembly' })).total, 2);
+  const suppressed = await search({ status: 'suppressed' });
+  assert.equal(suppressed.total, 0);
+  assert.equal(suppressed.next_offset, null);
+  assert.deepEqual(suppressed.occurrences, []);
+
+  const direct = await call('creo_model_parameters', { model: baseModel, limit: 1 });
+  const viaPath = await call('creo_model_parameters', { model: assembly, model_type: 'assembly',
+    component_path: secondPath, limit: 1 });
+  assert.equal(viaPath.total, direct.total);
+  assert.equal(viaPath.parameters.length, Math.min(1, direct.total));
+  assert.equal(viaPath.next_offset, direct.total > 1 ? 1 : null);
+  assert.deepEqual(viaPath.parameters, direct.parameters);
+  for (const parameter of viaPath.parameters) {
+    assert.equal(typeof parameter.name, 'string');
+    assert.equal(typeof parameter.type, 'string');
+    assert.ok(Object.hasOwn(parameter, 'value') && Object.hasOwn(parameter, 'unit'));
+    const byParameter = { query: baseModel, parameter_name: parameter.name.toLowerCase(), limit: 1 };
+    assert.equal((await search(byParameter)).total, 2);
+    if (parameter.type === 'string') {
+      const page = await search({ ...byParameter, parameter_value: parameter.value, offset: 1 });
+      assert.equal(page.total, 2);
+      assert.deepEqual(page.occurrences[0].path, secondPath);
+      assert.equal((await search({ ...byParameter, parameter_value: 'no_match_v190' })).total, 0);
+    }
+  }
+  assert.equal((await search({ parameter_name: 'MISSING_V190_PARAMETER' })).total, 0);
 }
 
 async function verifyExtendedAssembly() {
@@ -1233,6 +1411,8 @@ async function verifyExtendedAssembly() {
     assert.ok(occurrences.every(item => item.available), JSON.stringify(occurrences));
   }
 
+  await verifyOccurrencePages(assembly, bom, baseModel, basePath, secondSubId);
+
   const getViews = () => call('creo_assembly_exploded_views', { assembly });
   const initialViews = await getViews();
   assert.equal(initialViews.exploded, false, JSON.stringify(initialViews));
@@ -1288,7 +1468,7 @@ try {
     protocolVersion: '2024-11-05', capabilities: {}, clientInfo: { name: 'creo2-smoke', version: '1.0.0' },
   });
   assert.equal(setup.protocolVersion, '2024-11-05');
-  assert.equal(setup.serverInfo.version, '1.7.2');
+  assert.equal(setup.serverInfo.version, '1.9.0');
   server.stdin.write('{"jsonrpc":"2.0","method":"notifications/initialized"}\n');
   const available = await rpc('tools/list');
   for (const name of ['creo_status', 'creo_new_part', 'creo_rectangle_sketch', 'creo_extrude', 'creo_through_hole', 'creo_hole',
@@ -1299,19 +1479,39 @@ try {
     'creo_new_assembly', 'creo_assembly_add_component', 'creo_assembly_inspect', 'creo_save_assembly', 'creo_open_assembly',
     'creo_assembly_geometry', 'creo_assembly_set_constraints', 'creo_assembly_get_constraints', 'creo_assembly_bom',
     'creo_assembly_interference', 'creo_assembly_create_exploded_view', 'creo_assembly_show_exploded_view',
-    'creo_assembly_unexplode', 'creo_assembly_exploded_views']) {
+    'creo_assembly_unexplode', 'creo_assembly_exploded_views', 'creo_view_focus', 'creo_model_parameters',
+    'creo_assembly_tree', 'creo_component_search', 'creo_component_transform', 'creo_component_coordinates',
+    'creo_component_bounds', 'creo_component_mass_properties', 'creo_assembly_mass_properties', 'creo_part_mass_properties']) {
     assert.ok(available.tools.some(tool => tool.name === name), name);
   }
-  assert.equal(available.tools.length, 42);
+  assert.equal(available.tools.length, 52);
   const fields = name => available.tools.find(tool => tool.name === name).inputSchema.properties;
   const hyphenated = 'ASM-FIXTURE-B-20261218';
   for (const field of [fields('creo_assembly_inspect').assembly, fields('creo_assembly_bom').assembly,
     fields('creo_assembly_add_component').component, fields('creo_inspect').model, fields('creo_new_part').name]) {
     assert.match(hyphenated, new RegExp(field.pattern));
   }
-  for (const assembly of ['-fixture', 'a'.repeat(31), 'a-b.asm', 'a-b/part', 'a-b\n', 'LPT2', 'CON']) {
+  for (const model of ['3号-模型_01', '舱'.repeat(31), '9'.repeat(31), 'a'.repeat(31)]) {
+    for (const field of [fields('creo_assembly_bom').assembly, fields('creo_assembly_tree').assembly,
+      fields('creo_component_bounds').assembly, fields('creo_inspect').model, fields('creo_model_parameters').model]) {
+      assert.match(model, new RegExp(field.pattern));
+    }
+    await expectError('creo_new_part', { name: model }, /non-reserved/i);
+  }
+  for (const assembly of ['-fixture', 'a'.repeat(32), '舱'.repeat(32), 'a-b.asm', 'a-b/part', 'a-b\n', 'LPT2', 'CON']) {
     await expectError('creo_assembly_bom', { assembly }, /non-reserved/i);
   }
+  await expectError('creo_assembly_tree', { assembly: hyphenated, limit: 101 }, /limit/i);
+  await expectError('creo_model_parameters', { model: 'plate', offset: -1 }, /offset/i);
+  await expectError('creo_model_parameters', { model: 'plate', component_path: [1] }, /model_type/i);
+  await expectError('creo_component_search', { assembly: hyphenated, under_path: [0] }, /under_path/i);
+  await expectError('creo_component_search', { assembly: hyphenated, status: 'hidden' }, /status/i);
+  for (const name of ['creo_component_transform', 'creo_component_coordinates', 'creo_component_mass_properties']) {
+    await expectError(name, { assembly: hyphenated, component_path: [] }, /component_path/i);
+  }
+  await expectError('creo_view_focus', { model: 'plate', mode: 'feature' }, /feature_id/i);
+  await expectError('creo_view_focus', { model: 'plate', mode: 'fit', feature_id: 2 }, /feature_id/i);
+  await expectError('creo_view_focus', { model: 'plate', follow: 'always' }, /follow/i);
   await expectError('creo_assembly_show_exploded_view', { assembly: hyphenated, name: 'bad-view' }, /name must match/i);
   await expectError('creo_new_part', { name: '../escape' }, /name/i);
   await expectError('creo_new_part', { name: 'mmns_part_solid' }, /non-reserved/i);
@@ -1379,13 +1579,13 @@ try {
   } else if (assemblyOnly) {
     assert.equal(status.connected, true, JSON.stringify(status));
     assert.equal(status.protocol, 9);
-    assert.equal(status.bridge_version, '1.7.2');
+    assert.equal(status.bridge_version, setup.serverInfo.version);
     await verifyAssembly();
     await verifyExtendedAssembly();
   } else {
     assert.equal(status.connected, true, JSON.stringify(status));
     assert.equal(status.protocol, 9);
-    assert.equal(status.bridge_version, '1.7.2');
+    assert.equal(status.bridge_version, setup.serverInfo.version);
     const bracket = await verifyPlanarBracket();
     await verifyPlanarHoles(bracket);
     await verifyFaceHolePattern();
@@ -1397,6 +1597,29 @@ try {
     const extrude = await call('creo_extrude', { model, sketch_id: sketch.feature_id, depth_mm: 12 });
     const edgeHole = await call('creo_through_hole', { model, extrude_id: extrude.feature_id, x_mm: -11, y_mm: 6, diameter_mm: 6, placement: 'edge_offset' });
     const datumHole = await call('creo_through_hole', { model, extrude_id: extrude.feature_id, x_mm: 11, y_mm: -6, diameter_mm: 6, placement: 'datum_xy' });
+    assertFocus(datumHole, 'auto', ['feature'], 4);
+    assert.ok(datumHole.view.zoom > 1, JSON.stringify(datumHole));
+    const focus = options => call('creo_view_focus', { model, ...options });
+    const held = await focus({ mode: 'refresh', follow: 'off' });
+    near(held.view.zoom, datumHole.view.zoom);
+    try {
+      const hole = feature(await call('creo_inspect', { model }), datumHole.feature_id, 'hole');
+      const dimension_id = dimension(hole, 'HOLE_OFFSET_Y_').id;
+      const editOffset = value_mm => call('creo_set_dimension', {
+        model, feature_id: datumHole.feature_id, dimension_id, value_mm,
+      });
+      const unchanged = await editOffset(7);
+      assertFocus(unchanged, 'off', ['refresh']);
+      near(unchanged.view.zoom, held.view.zoom);
+      near((await focus({ mode: 'refresh' })).view.zoom, held.view.zoom);
+      await editOffset(6);
+      await expectError('creo_view_focus', { model, mode: 'feature', feature_id: 2_147_483_647, follow: 'fit' }, /stage/);
+      assert.equal((await call('creo_status')).follow, 'off');
+    } finally {
+      const restored = await focus({ mode: 'fit', follow: 'auto' });
+      assertFocus(restored, 'auto', ['fit']);
+      near(restored.view.zoom, 1);
+    }
     let inspection = await call('creo_inspect', { model });
     const sketchInfo = feature(inspection, sketch.feature_id, 'sketch');
     const extrudeInfo = feature(inspection, extrude.feature_id, 'extrusion');

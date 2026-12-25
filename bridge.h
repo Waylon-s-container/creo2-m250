@@ -24,8 +24,11 @@ typedef enum BridgeExtrudeDirection {
 
 int BridgeInitialize(int argc, char **argv, char *version, char *build, wchar_t error[80]);
 void BridgeTerminate(void);
-const char *BridgeDesktopRead(const char *command, const char *argument);
+const char *BridgeDesktopRead(char **fields, size_t count);
 void BridgeSetStage(const char *stage);
+void ReplyAdd(const char *format, ...);
+void ReplyWideString(const wchar_t *value);
+void ReplyVector(const double *vector);
 void BridgeRefitCurrentView(ProMdl model);
 ProError BridgeSketchCreate(ProSolid solid, double width_mm, double height_mm,
                             double center_x, double center_y, const BridgeSketchPlacement *placement,

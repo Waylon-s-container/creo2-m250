@@ -16,15 +16,26 @@ const session = resolve(options[1] || process.env.CREO2_BRIDGE_SESSION || join(l
 const queue = join(session, 'queue');
 const models = join(session, 'models');
 const bridgeProtocol = 9;
-const version = '1.7.2';
-const reader = join(launchedFrom, 'bin', 'creo2_reader.exe');
-const desktopCommands = ['status', 'assembly_inspect', 'assembly_bom'];
+const version = '1.9.0';
+const reader = join(launchedFrom, 'bin', version, 'creo2_reader.exe');
+const desktopCommands = ['status', 'inspect', 'geometry', 'assembly_inspect', 'assembly_bom',
+  'assembly_geometry', 'assembly_get_constraints', 'assembly_interference', 'model_parameters',
+  'assembly_tree', 'component_search', 'component_transform', 'component_coordinates',
+  'component_bounds', 'component_mass_properties', 'assembly_mass_properties', 'part_mass_properties'];
+const newCommands = new Set(['model_parameters', 'assembly_tree', 'component_search', 'component_transform',
+  'component_coordinates', 'component_bounds', 'component_mass_properties', 'assembly_mass_properties',
+  'part_mass_properties', 'view_focus']);
 const runFile = promisify(execFile);
 const mmLimit = 100_000;
 const idLimit = 2_147_483_647;
 const modelPattern = '^[A-Za-z][A-Za-z0-9_-]{0,29}(?![\\s\\S])';
 const reservedName = /^(con|prn|aux|nul|com[0-9]|lpt[0-9]|mmns_part_solid|mmns_part_sheetmetal)$/i;
 const nameField = { type: 'string', pattern: modelPattern, description: 'Creo model name without an extension.' };
+const readName = { type: 'string', pattern: '^[A-Za-z0-9\u3400-\u4dbf\u4e00-\u9fff][A-Za-z0-9_\u3400-\u4dbf\u4e00-\u9fff-]{0,30}(?![\\s\\S])',
+  description: 'Loaded model name, including Chinese or digit-leading names. No folder, extension or version.' };
+const modelType = { type: 'string', enum: ['part', 'assembly'], default: 'part' };
+const page = { offset: { type: 'integer', minimum: 0, maximum: idLimit, default: 0 },
+  limit: { type: 'integer', minimum: 1, maximum: 100, default: 50 } };
 const sizeField = { type: 'number', exclusiveMinimum: 0, maximum: mmLimit };
 const offsetField = { type: 'number', minimum: -mmLimit, maximum: mmLimit };
 const centerField = { ...offsetField, default: 0 };
@@ -39,6 +50,10 @@ const positiveId = { type: 'integer', minimum: 1, maximum: idLimit };
 const componentPath = { type: 'array', items: positiveId, minItems: 0, maxItems: 25,
   description: 'Ordered component feature IDs from the root assembly. An empty path selects the root assembly.' };
 const instancePath = { ...componentPath, minItems: 1 };
+const instanceFields = { assembly: readName, component_path: instancePath };
+const treeFields = { assembly: readName, ...page,
+  include_bounds: { type: 'boolean', default: false, description: 'Include conservative bounds in the root frame.' },
+  include_mass: { type: 'boolean', default: false, description: 'Include Creo mass properties in the root frame. Prefer small pages.' } };
 const geometryReference = {
   kind: { type: 'string', enum: ['surface', 'datum_plane', 'axis', 'coordinate_system'] },
   id: { ...positiveId, description: 'Geometry ID from creo_assembly_geometry, not the feature ID.' },
@@ -85,7 +100,10 @@ function sketchTool(name, command, description, properties, required = Object.ke
 }
 
 const tools = [
-  tool('creo_status', 'status', 'Check the local Creo 2.0 M250 connection. Desktop read-only mode supports status, assembly inspection and BOM only.'),
+  tool('creo_status', 'status', 'Identify the active Creo model, connection mode, version and available tools. A desktop connection is read-only.'),
+  tool('creo_view_focus', 'view_focus', 'In the dedicated session fit a model, focus on a feature or direct component ID, or refresh without zooming. Follow controls subsequent modeling steps for this session.',
+    { model: nameField, model_type: modelType, mode: { type: 'string', enum: ['fit', 'feature', 'refresh'], default: 'fit' },
+      feature_id: positiveId, follow: { type: 'string', enum: ['keep', 'auto', 'fit', 'off'], default: 'keep' } }, ['model']),
   tool('creo_new_part', 'new', 'Create a millimeter Creo solid or sheet-metal part in the bridge session.',
     { name: nameField, part_type: { type: 'string', enum: ['solid', 'sheet_metal'], default: 'solid' } }, ['name']),
   tool('creo_new_assembly', 'new_assembly', 'Create a native metric Creo design assembly in the bridge session.',
@@ -160,10 +178,28 @@ const tools = [
       radius_mm: { ...sizeField, description: 'Inside bend radius in millimeters.' } }),
   tool('creo_sheet_metal_flat_pattern', 'sheet_flat', 'Create the native flat pattern after forming. Use creo_geometry to pick the broad planar base wall face to hold fixed.',
     { model: nameField, fixed_surface_id: positiveId }),
-  tool('creo_inspect', 'inspect', 'Read native feature IDs, parent feature IDs, sketch section frames, dimension symbols, mass properties and model bounds.', { model: nameField }),
-  tool('creo_assembly_inspect', 'assembly_inspect', 'Read native assembly components, placement transforms, placed state and under-constrained state.', { assembly: nameField }),
+  tool('creo_inspect', 'inspect', 'Read part features, parents, sketch frames, dimensions, volume, centroid and bounds.', { model: readName }),
+  tool('creo_model_parameters', 'model_parameters', 'Read typed model parameters and their units. Set model_type to assembly for an assembly or a nested component path.',
+    { model: readName, model_type: modelType, component_path: { ...componentPath, default: [] }, ...page }, ['model']),
+  tool('creo_assembly_tree', 'assembly_tree', 'Page through all occurrence paths, states and transforms to the root assembly. Suppressed instances have null positions. Repeated subassemblies retain distinct paths.', treeFields, ['assembly']),
+  tool('creo_component_search', 'component_search', 'Search occurrences by name substring, model type, state, branch or model parameter. Offsets apply after filtering. A parameter filter requires a loaded component.',
+    { ...treeFields, query: { type: 'string', pattern: '^[A-Za-z0-9_\u3400-\u4dbf\u4e00-\u9fff-]{1,31}(?![\\s\\S])' },
+      model_type: { type: 'string', enum: ['all', 'part', 'assembly'], default: 'all' },
+      status: { type: 'string', enum: ['all', 'active', 'suppressed', 'unavailable'], default: 'all' },
+      under_path: { ...componentPath, default: [] },
+      parameter_name: { type: 'string', pattern: '^[A-Za-z0-9_\u3400-\u4dbf\u4e00-\u9fff]{1,31}(?![\\s\\S])' },
+      parameter_value: { type: 'string', pattern: '^[^\\x00-\\x1f\\x7f\\ud800-\\udfff]{0,80}(?![\\s\\S])',
+        description: 'Optional exact text, true/false, or a number in the native parameter unit. Requires parameter_name.' } }, ['assembly']),
+  tool('creo_component_transform', 'component_transform', 'Read the 4x4 component-to-root transform for an occurrence. Row vectors, translation in row 4 in mm.', instanceFields),
+  tool('creo_component_coordinates', 'component_coordinates', 'Read the component origin in mm and local X/Y/Z unit vectors expressed in the root frame.', instanceFields),
+  tool('creo_component_bounds', 'component_bounds', 'Return local and root-frame conservative axis-aligned bounding boxes in mm. Empty component_path selects the root.',
+    { assembly: readName, component_path: { ...componentPath, default: [] } }, ['assembly']),
+  tool('creo_component_mass_properties', 'component_mass_properties', 'Read native instance mass, centroid and inertia in the root assembly frame. Verify density_status and materials before engineering use.', instanceFields),
+  tool('creo_assembly_mass_properties', 'assembly_mass_properties', 'Read Creo assembly mass in kg, centroid in mm and inertia tensors in kg mm^2. Verify component densities before engineering use.', { assembly: readName }),
+  tool('creo_part_mass_properties', 'part_mass_properties', 'Read part mass, density status, centroid, inertia tensors and principal moments in the model frame. Never treat possible_default as a verified density.', { model: readName }),
+  tool('creo_assembly_inspect', 'assembly_inspect', 'Read direct assembly components, placement transforms, placed state and under-constrained state.', { assembly: readName }),
   tool('creo_assembly_geometry', 'assembly_geometry', 'List assembly or component face and reference geometry in the selected model’s local coordinates. Obtain nested paths from creo_assembly_bom.',
-    { assembly: nameField, component_path: { ...componentPath, default: [] },
+    { assembly: readName, component_path: { ...componentPath, default: [] },
       include_edges: { type: 'boolean', default: false }, include_references: { type: 'boolean', default: true },
       include_quilts: { type: 'boolean', default: false }, surface_id: positiveId }, ['assembly']),
   tool('creo_assembly_set_constraints', 'assembly_set_constraints',
@@ -171,11 +207,11 @@ const tools = [
     { assembly: nameField, component_id: positiveId,
       constraints: { type: 'array', items: constraintField, minItems: 1, maxItems: 16 } }),
   tool('creo_assembly_get_constraints', 'assembly_get_constraints', 'Read native component constraints, reference paths and geometry IDs, sides, offsets and placement state.',
-    { assembly: nameField, component_id: positiveId }),
+    { assembly: readName, component_id: positiveId }),
   tool('creo_assembly_bom', 'assembly_bom', 'Read grouped part and subassembly quantities and the recursive component occurrence tree. Suppressed occurrences are listed with their status.',
-    { assembly: nameField }),
+    { assembly: readName }),
   tool('creo_assembly_interference', 'assembly_interference', 'Check exact solid interference in the assembled master representation. Returns colliding part paths and overlap volumes in cubic millimeters. Touching faces do not count.',
-    { assembly: nameField }),
+    { assembly: readName }),
   tool('creo_assembly_create_exploded_view', 'assembly_explode_create', 'Create a named Creo exploded view from ordered XYZ translations in the root assembly frame. Set replace to edit an existing view and activate to display it.',
     { assembly: nameField, name: explodeNameField,
       moves: { type: 'array', items: explodeMoveField, minItems: 1, maxItems: 32 },
@@ -188,7 +224,7 @@ const tools = [
   tool('creo_assembly_exploded_views', 'assembly_explode_views', 'Read the current explode state and native named views, including their move order, vectors, and component paths.',
     { assembly: nameField }),
   tool('creo_geometry', 'geometry', 'List solid face IDs and geometry. Optionally include contour edges, datum planes and axes, sketch curves, or quilt surfaces.',
-    { model: nameField, include_edges: { type: 'boolean', default: false },
+    { model: readName, include_edges: { type: 'boolean', default: false },
       include_references: { type: 'boolean', default: false }, include_quilts: { type: 'boolean', default: false },
       surface_id: { ...positiveId, description: 'Filter to this face ID. Enable include_quilts to find quilt faces.' } }, ['model']),
   tool('creo_set_dimension', 'dimension', 'Set a driving dimension on the feature by ID or exact symbol and regenerate. Use value_mm for lengths, radii and diameters or value_deg for angular dimensions.',
@@ -243,8 +279,9 @@ function checkedValue(schema, value, key) {
   }
   if (schema.enum) {
     if (!schema.enum.includes(value)) throw new Error(`${key} must be one of ${schema.enum.join(', ')}.`);
-  } else if (schema === nameField) {
+  } else if (schema === nameField || schema === readName) {
     if (typeof value !== 'string' || !new RegExp(schema.pattern).test(value) || reservedName.test(value)) {
+      if (schema === readName) throw new Error(`${key} must be a non-reserved loaded Creo name of 1 to 31 letters, digits, Han characters, hyphens or underscores, starting with a letter, digit or Han character.`);
       throw new Error(`${key} must be a non-reserved Creo name of 1 to 30 ASCII letters, digits, hyphens or underscores, starting with a letter.`);
     }
     return value.toLowerCase();
@@ -280,6 +317,29 @@ function wireReference(reference) {
 function argumentsFor(definition, rawArgs) {
   const args = checkedObject(definition.inputSchema, rawArgs);
   const { name, inputSchema } = definition;
+  if (name === 'creo_view_focus') {
+    if ((args.mode === 'feature') !== Object.hasOwn(args, 'feature_id')) {
+      throw new Error('Supply feature_id exactly when mode is feature.');
+    }
+    return [args.model, args.model_type, args.mode, args.feature_id ?? 0, args.follow].map(wireScalar);
+  }
+  if (name === 'creo_model_parameters') {
+    if (args.component_path.length && args.model_type !== 'assembly') throw new Error('component_path requires model_type assembly.');
+    return [args.model, args.model_type, wirePath(args.component_path), args.offset, args.limit].map(wireScalar);
+  }
+  if (name === 'creo_component_search' || name === 'creo_assembly_tree') {
+    const fields = [args.assembly, args.offset, args.limit, args.include_bounds, args.include_mass];
+    if (name === 'creo_component_search') {
+      fields.push(args.query ?? '*', args.model_type, args.status, wirePath(args.under_path));
+      if (args.parameter_name) fields.push(args.parameter_name);
+      if (args.parameter_value !== undefined) {
+        if (!args.parameter_name) throw new Error('parameter_value requires parameter_name.');
+        fields.push(`~${Buffer.from(args.parameter_value, 'utf8').toString('hex')}`);
+      }
+    }
+    return fields.map(wireScalar);
+  }
+  if (name.startsWith('creo_component_')) return [args.assembly, wirePath(args.component_path)];
   if (name === 'creo_assembly_set_constraints') {
     const constraints = args.constraints.flatMap(({ type, assembly_reference, component_reference, offset_mm }, index) => {
       if (!type.endsWith('_offset') && offset_mm !== 0) {
@@ -365,8 +425,10 @@ function desktopFailure({ stage, code }) {
     return `Cannot connect to the local Creo desktop (TOOLKIT ${code}). Check that Creo is running and ready.`;
   }
   if (stage === 'verify_creo_2_m250') return 'The desktop reader requires Creo Parametric 2.0 M250.';
-  if (stage === 'find_loaded_desktop_assembly' && code === -4) return 'Open this assembly in the Creo desktop before reading it.';
-  if (code === -10002) return 'The assembly must use millimeters.';
+  if (stage === 'find_loaded_assembly' || stage === 'find_loaded_part') return 'Open the requested model in Creo before reading it. Check its name and type.';
+  if (stage === 'resolve_assembly_component_path') return 'Check that every ID in component_path is an active component of its parent assembly.';
+  if (code === -10002) return 'Spatial queries require millimeter models.';
+  if (code === -10003) return 'The response is too large. Request a smaller page or fewer geometry details.';
   return `Creo desktop read failed at ${stage} (TOOLKIT ${code}).`;
 }
 
@@ -376,11 +438,11 @@ async function runDesktopRead(command, args, bridgeMessage) {
   let stdout;
   try {
     ({ stdout } = await runFile(reader, [command, ...args], {
-      windowsHide: true, cwd: dirname(reader), timeout: 45_000,
+      windowsHide: true, cwd: dirname(reader), timeout: 45_000, maxBuffer: 4 * 1024 * 1024,
       env: { ...process.env, PRO_COMM_MSG_EXE: comm },
     }));
   } catch (error) {
-    if (error.code === 'ENOENT') throw new Error(`${bridgeMessage} Build bin/creo2_reader.exe with build.ps1 for desktop reads.`);
+    if (error.code === 'ENOENT') throw new Error(`${bridgeMessage} Build bin/${version}/creo2_reader.exe with build.ps1 for desktop reads.`);
     throw new Error(`${bridgeMessage} Creo desktop reader ${error.killed ? 'timed out' : `failed (${error.code})`}.`);
   }
   const prefix = 'CREO_MCP_RESULT ';
@@ -395,6 +457,10 @@ async function runDesktopRead(command, args, bridgeMessage) {
   return { ...response, mode: 'desktop_read_only', read_only: true };
 }
 
+function wireText(value) {
+  return /[^\x00-\x7f]/.test(value) ? `~${Buffer.from(value, 'utf8').toString('hex')}` : value;
+}
+
 async function dispatch(command, args) {
   let ready;
   try {
@@ -404,18 +470,25 @@ async function dispatch(command, args) {
     if (!desktopCommands.includes(command)) {
       throw new Error(`${error.message} This tool requires a dedicated Creo session started with start-creo.ps1.`);
     }
-    return runDesktopRead(command, args, error.message);
+    return runDesktopRead(command, args.map(wireText), error.message);
   }
-  if (ready.bridge_version !== version && (args[0]?.includes('-') ||
+  if (ready.bridge_version !== version && (newCommands.has(command) ||
+      (desktopCommands.includes(command) && args.length && !new RegExp(modelPattern).test(args[0])))) {
+    throw new Error(`This request requires the ${version} Creo bridge. Save your work and restart the dedicated session with the new launcher.`);
+  }
+  if (ready.bridge_version !== version && ready.bridge_version !== '1.7.2' && (args[0]?.includes('-') ||
       (command === 'assembly_add_component' && args[1].includes('-')))) {
-    throw new Error(`Hyphenated model names require the ${version} Creo bridge. Rebuild and restart the dedicated session.`);
+    throw new Error('Hyphenated model names require the 1.7.2 Creo bridge or later. Rebuild and restart the dedicated session.');
   }
-  const response = await runNative(ready, command, args, command === 'status' ? 3_000 : 45_000);
+  const response = await runNative(ready, command, args.map(wireText), command === 'status' ? 3_000 : 45_000);
   if (command === 'status' && response.ok) {
     if (response.pid !== ready.pid || response.protocol !== ready.protocol) {
       throw new Error('The Creo bridge restarted while checking the connection.');
     }
-    return { ...response, mode: 'dedicated', read_only: false };
+    const upgrade = response.bridge_version !== version;
+    const available = tools.filter(entry => !upgrade || !newCommands.has(entry.command));
+    return { ...response, mode: 'dedicated', read_only: false, upgrade_required: upgrade,
+      available_tools: available.map(entry => entry.definition.name) };
   }
   return response;
 }
@@ -502,7 +575,7 @@ async function callTool(params) {
       if (entry.command !== 'status') throw error;
       return { ok: false, message: error.message };
     });
-    if (entry.command === 'status') return toolResult({ ...response, connected: response.ok });
+    if (entry.command === 'status') return toolResult({ ...response, server_version: version, connected: response.ok });
     if (response.ok && entry.command === 'save') response.path = await savedPartPath(args[0]);
     if (response.ok && entry.command === 'save_assembly') response.path = await savedAssemblyPath(args[0]);
     return toolResult(response, !response.ok);

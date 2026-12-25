@@ -12,7 +12,7 @@ if (Test-Path -LiteralPath $readyPath) {
     $ready = Get-Content -LiteralPath $readyPath -Encoding UTF8 -Raw | ConvertFrom-Json -ErrorAction SilentlyContinue
     if ($ready.pid -gt 0 -and
         (Get-Process -Id $ready.pid -ErrorAction SilentlyContinue | Where-Object ProcessName -eq xtop)) {
-        if ($ready.protocol -ne 9 -or $ready.bridge_version -ne '1.7.2') {
+        if ($ready.protocol -ne 9 -or $ready.bridge_version -ne '1.9.0') {
             throw "Save and exit the older Creo MCP session in $sessionPath before upgrading it."
         }
         Write-Output "Creo 2.0 MCP is already running in $sessionPath."
@@ -34,7 +34,7 @@ $profile = Join-Path $binaryDirectory 'parametric.psf'
 $template = Join-Path $CreoRoot 'Common Files\M250\templates\mmns_part_solid.prt'
 $sheetTemplate = Join-Path $CreoRoot 'Common Files\M250\templates\mmns_part_sheetmetal.prt'
 $assemblyTemplate = Join-Path $CreoRoot 'Common Files\M250\templates\mmns_asm_design.asm'
-$dll = Join-Path $PSScriptRoot 'bin\creo2_agent.dll'
+$dll = Join-Path $PSScriptRoot 'bin\1.9.0\creo2_agent.dll'
 foreach ($file in @($creo, $profile, $template, $assemblyTemplate, $dll)) {
     if (-not (Test-Path -LiteralPath $file -PathType Leaf)) { throw "Required file is missing: $file" }
 }

@@ -58,7 +58,7 @@ foreach ($required in @($compiler,$linker,$sdkInclude,$sdkLibrary,$VisualCppHead
     if (-not (Test-Path -LiteralPath $required)) { throw "Missing build dependency $required" }
 }
 
-$output = if ($OutputDirectory) { [IO.Path]::GetFullPath($OutputDirectory) } else { Join-Path $PSScriptRoot 'bin' }
+$output = if ($OutputDirectory) { [IO.Path]::GetFullPath($OutputDirectory) } else { Join-Path $PSScriptRoot 'bin\1.9.0' }
 New-Item -Path $output -ItemType Directory -Force | Out-Null
 $oldInclude = $env:INCLUDE
 $oldLibrary = $env:LIB
@@ -68,7 +68,9 @@ try {
     $env:LIB = "$(Join-Path $VisualCpp 'lib\amd64');$sdkLibrary"
     $env:PATH = "$compilerBin;$oldPath"
     $flags = @('/nologo','/c','/MT','/O2','/Gy','/W4','/WX','/wd4127','/GS','/fp:precise','/DPRO_MACHINE=36','/DPRO_OS=4',"/I$ptcInclude")
-    $objects = foreach ($module in @('bridge','assembly','assembly_inspect','assembly_constraints','assembly_analysis','assembly_explode','sketch','cut','revolve','sweep','surface','hole','slot','chamfer','round','pattern','sheet_base','sheet_bend')) {
+    $objects = foreach ($module in @('bridge','model_parameters','spatial_properties','view_focus',
+        'assembly','assembly_inspect','assembly_constraints','assembly_analysis','assembly_explode',
+        'sketch','cut','revolve','sweep','surface','hole','slot','chamfer','round','pattern','sheet_base','sheet_bend')) {
         $source = Join-Path $PSScriptRoot "$module.c"
         $object = Join-Path $output "$module.obj"
         & $compiler @flags "/Fo$object" $source | Out-Host
