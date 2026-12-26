@@ -1,7 +1,9 @@
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
+import { createHash } from 'node:crypto';
+import { readFile } from 'node:fs/promises';
 import { createInterface } from 'node:readline';
-import { dirname, join } from 'node:path';
+import { dirname, isAbsolute, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 const base = dirname(fileURLToPath(import.meta.url));
@@ -883,6 +885,97 @@ function verifyBend(geometry, flangeId, innerRadius, sheetThickness, angle) {
   near(Math.abs(flangeFace.normal[2]), Math.abs(Math.cos(angle * Math.PI / 180)));
 }
 
+async function verifyEditing() {
+  const tag = Date.now().toString(36);
+  const model = `agent_edit_${tag}`;
+  await call('creo_new_part', { name: model });
+  const sketch = await call('creo_rectangle_sketch', { model, width_mm: 80, height_mm: 40 });
+  const sketch_id = sketch.feature_id;
+  const refs = await call('creo_sketch_constraints', { model, sketch_id });
+  assert.ok(refs.constraints.some(item => item.enabled && item.type === 'coincident'));
+  assert.equal(refs.relations.length, 2);
+  const ratio = { model, sketch_id, height_per_width: 0.9 };
+  assert.equal((await call('creo_set_sketch_ratio', ratio)).preview, true);
+  await call('creo_set_sketch_ratio', { ...ratio, preview: false });
+  const stock = await call('creo_extrude', { model, sketch_id, depth_mm: 6 });
+  const blocker = { model, feature_id: sketch_id, action: 'suppress' };
+  assert.ok((await call('creo_feature_state', blocker)).blocking_ids.includes(stock.feature_id));
+  await expectError('creo_feature_state', { ...blocker, preview: false }, /children/);
+  const change = { feature_id: sketch_id, dimension_symbol: `RECT_WIDTH_${sketch_id}`, value_mm: 100, expected_value: 80 };
+  const edits = { model, changes: [change, { feature_id: stock.feature_id,
+    dimension_symbol: `EXTRUDE_DEPTH_${stock.feature_id}`, value_mm: 10 }] };
+  assert.equal((await call('creo_redefine_features', edits)).preview, true);
+  near((await call('creo_inspect', { model })).volume_mm3, 80 * 72 * 6);
+  await call('creo_redefine_features', { ...edits, preview: false });
+  await expectError('creo_redefine_features', { ...edits, preview: false }, /expected_dimension/);
+  await call('creo_set_sketch_ratio', { ...ratio, preview: false, height_per_width: 0 });
+  await expectError('creo_redefine_features', { model, preview: false, changes: [
+    { ...change, value_mm: 86, expected_value: 100 },
+    { feature_id: sketch_id, dimension_symbol: `RECT_X_OFFSET_${sketch_id}`, value_mm: 7 },
+  ] }, /dimension/);
+  near((await call('creo_inspect', { model })).volume_mm3, 90000);
+  const copy = `agent_copy_${tag}`;
+  await call('creo_copy_part', { model, new_name: copy });
+  const flip = { model: copy, feature_id: stock.feature_id };
+  assert.equal((await call('creo_flip_extrusion', flip)).preview, true);
+  await call('creo_flip_extrusion', { ...flip, preview: false });
+  near((await call('creo_inspect', { model: copy })).bounds_mm.min[2], -10);
+  near((await call('creo_inspect', { model })).bounds_mm.max[2], 10);
+  await call('creo_save_part', { model: copy });
+  const seed = await call('creo_through_hole', { model, extrude_id: stock.feature_id, x_mm: -5, y_mm: 9, diameter_mm: 4 });
+  const toggle = { model, feature_id: seed.feature_id, preview: false };
+  await call('creo_feature_state', { ...toggle, action: 'suppress' });
+  near((await call('creo_inspect', { model })).volume_mm3, 90000);
+  await call('creo_feature_state', { ...toggle, action: 'resume' });
+  near((await call('creo_inspect', { model })).volume_mm3, 90000 - 40 * Math.PI);
+  const { datum_planes: planes } = await call('creo_geometry', { model, include_references: true });
+  const pattern = { model, seed_feature_id: seed.feature_id, datum_plane_id: planes.find(item => item.normal[0] > 0.99).id,
+    spacing_mm: 10, count: 3, second_datum_plane_id: planes.find(item => item.normal[1] > 0.99).id,
+    second_spacing_mm: -13, second_count: 2 };
+  await expectError('creo_linear_pattern', { ...pattern, spacing_mm: 100 }, /stage/);
+  const grid = await call('creo_linear_pattern', pattern);
+  assert.equal(grid.pattern_count, 6);
+  assert.equal(grid.view.applied, 'feature');
+  await call('creo_save_part', { model });
+  await call('creo_open_part', { name: model, reload: true });
+  const plate = await call('creo_inspect', { model });
+  near(plate.volume_mm3, 90000 - 240 * Math.PI);
+  assert.equal(feature(plate, grid.feature_id, 'pattern').pattern_count, 6);
+  assert.equal(plate.features.filter(item => item.pattern_role === 'member').length, 5);
+
+  const ring = `agent_ring_${tag}`;
+  await call('creo_new_part', { name: ring });
+  const annulus = await call('creo_ring_sketch', { model: ring, center_x_mm: 2, center_y_mm: -3,
+    outer_diameter_mm: 30, inner_diameter_mm: 14 });
+  await call('creo_extrude', { model: ring, sketch_id: annulus.feature_id, depth_mm: 6 });
+  const inside = dimension(feature(await call('creo_inspect', { model: ring }), annulus.feature_id, 'sketch'), 'INNER_DIAMETER_');
+  await expectError('creo_redefine_features', { model: ring, preview: false, changes: [
+    { feature_id: annulus.feature_id, dimension_id: inside.id, value_mm: 31 }] }, /ring_inner_diameter/);
+  await call('creo_redefine_features', { model: ring, preview: false, changes: [
+    { feature_id: annulus.feature_id, dimension_id: inside.id, value_mm: 10, expected_value: 14 }] });
+  near((await call('creo_inspect', { model: ring })).volume_mm3, 1200 * Math.PI);
+  await call('creo_save_part', { model: ring });
+  const surface = `agent_mirror_${tag}`;
+  await call('creo_new_part', { name: surface });
+  const profile = await call('creo_rectangle_sketch', { model: surface, center_x_mm: 19, center_y_mm: 1, width_mm: 10, height_mm: 20 });
+  const fill = await call('creo_fill_surface', { model: surface, sketch_id: profile.feature_id });
+  const geometry = await call('creo_geometry', { model: surface, include_references: true, include_quilts: true });
+  const quilt = { model: surface, quilt_id: geometry.quilts.find(item => item.surfaces[0].feature_id === fill.feature_id).id };
+  const mirror = await call('creo_mirror_quilt', { ...quilt, datum_plane_id: geometry.datum_planes.find(item => item.normal[0] > 0.99).id });
+  assert.equal(mirror.type, 'mirror');
+  const result = await call('creo_thicken', { ...quilt, thickness_mm: 2 });
+  near(result.volume_added_mm3, 400);
+  const line = await call('creo_line_sketch', { model: surface, start_x_mm: -10, start_y_mm: 4, end_x_mm: 10, end_y_mm: 4 });
+  const open = await call('creo_extrude_surface', { model: surface, sketch_id: line.feature_id, depth_mm: 8, direction: '-normal' });
+  await call('creo_save_part', { model: surface });
+  await call('creo_open_part', { name: surface, reload: true });
+  const faces = await call('creo_geometry', { model: surface, include_quilts: true });
+  near(totalArea(quiltFaces(faces, open.feature_id)), 160);
+  near(totalArea(quiltFaces(faces, mirror.feature_id)), 200);
+  near((await call('creo_inspect', { model: surface })).volume_mm3, 400);
+  console.log(JSON.stringify({ model, ring, surface, grid, copy, volume_mm3: plate.volume_mm3 }));
+}
+
 async function verifySheetMetal() {
   const model = `agent_sheet_${Date.now().toString(36)}`;
   await call('creo_new_part', { name: model, part_type: 'sheet_metal' });
@@ -947,6 +1040,15 @@ async function verifySheetMetal() {
   const fixedFace = (await call('creo_geometry', { model })).surfaces.find(surface => surface.id === baseFace.id);
   assert.ok(fixedFace, JSON.stringify(baseFace));
   const flat = await call('creo_sheet_metal_flat_pattern', { model, fixed_surface_id: fixedFace.id });
+  const sheet = await call('creo_sheet_metal_info', { model });
+  near(sheet.thickness_mm, 2);
+  near(sheet.current_size_mm[2], 2);
+  const bend = sheet.sheet_features.find(item => item.feature_id === flange.feature_id);
+  assert.ok(bend.developed_lengths[0].value_mm > 0);
+  const toggle = { model, feature_id: flat.feature_id, preview: false };
+  await call('creo_feature_state', { ...toggle, action: 'suppress' });
+  assert.ok((await call('creo_sheet_metal_info', { model })).current_size_mm[2] > 15);
+  await call('creo_feature_state', { ...toggle, action: 'resume' });
   inspection = await call('creo_inspect', { model });
   feature(inspection, flat.feature_id, 'sheet_metal_flat_pattern');
   near(inspection.bounds_mm.max[2] - inspection.bounds_mm.min[2], 2);
@@ -1135,6 +1237,11 @@ async function verifyAssembly() {
   const fixedInfo = assemblyFeature(inspection, baseModel);
   const movedInfo = assemblyFeature(inspection, movingModel);
   assertAssemblyTranslation(fixedInfo, [0, 0, 0]);
+  const endpoints = { assembly, first_path: [fixed.feature_id], second_path: [moved.feature_id] };
+  const rotated = await call('creo_minimum_distance', endpoints);
+  const gap = assertMeasuredPair(rotated, endpoints, 'pass', Math.hypot(16, 25, 45));
+  assertVector(gap.points_mm[0], [10, 10, 5]);
+  assertVector(gap.points_mm[1], [26, 35, 50]);
   assertAssemblyTranslation(movedInfo, [30, 40, 50]);
   assert.equal(fixedInfo.fixed, true, JSON.stringify(fixedInfo));
   assertAssemblyRotationZ(movedInfo, 90);
@@ -1282,6 +1389,141 @@ async function verifyOccurrencePages(assembly, bom, baseModel, basePath, secondS
   assert.equal((await search({ parameter_name: 'MISSING_V190_PARAMETER' })).total, 0);
 }
 
+function assertClearanceTotals(result, total, excluded = 0) {
+  assert.equal(result.complete, true, JSON.stringify(result));
+  assert.equal(result.pair_count, total, JSON.stringify(result));
+  assert.equal(result.excluded_count, excluded);
+  assert.equal(result.screened_count + result.measured_count, total);
+  assert.equal(result.pairs.length, result.measured_count);
+  assert.equal(result.counts.failed, 0);
+  for (const status of ['interference', 'contact_candidate', 'insufficient', 'pass']) {
+    const measured = result.pairs.filter(pair => pair.status === status).length;
+    assert.equal(result.counts[status], measured + (status === 'pass' ? result.screened_count : 0), status);
+  }
+  const distances = result.pairs.map(pair => pair.distance_mm);
+  assert.deepEqual(distances, [...distances].sort((first, second) => first - second));
+}
+
+function assertMeasuredPair(result, paths, status, distance) {
+  const [pair] = result.pairs;
+  assert.equal(pair?.status, status, JSON.stringify(result));
+  assert.deepEqual(new Set([pair.first.path.join('/'), pair.second.path.join('/')]),
+    new Set([paths.first_path.join('/'), paths.second_path.join('/')]));
+  near(pair.distance_mm, distance);
+  if (distance > 0) {
+    assert.equal(pair.points_mm?.length, 2, JSON.stringify(pair));
+    const [first, second] = pair.points_mm;
+    for (const point of [first, second]) assert.ok(point.length === 3 && point.every(Number.isFinite));
+    near(Math.hypot(...first.map((value, axis) => value - second[axis])), distance);
+  }
+  return pair;
+}
+
+async function verifyInitialClearances(placement, secondSubId) {
+  const { assembly, first_path: basePath, second_path: movingPath } = placement;
+  const repeated = { assembly, first_path: basePath, second_path: [secondSubId, basePath[1]] };
+  const nested = await call('creo_minimum_distance', repeated);
+  await expectError('creo_minimum_distance', { ...repeated, first_path: [basePath[0]] }, /require_active_clearance_scope/);
+  await expectError('creo_keepout_check', { assembly, keepout_path: [basePath[0]], threshold_mm: 3 }, /require_active_clearance_scope/);
+  await expectError('creo_assembly_clearance', { assembly, threshold_mm: 3, first_path: [basePath[0]], second_path: movingPath,
+    exclude_pairs: [{ first_path: basePath, second_path: repeated.second_path }] }, /require_unique_excluded_leaf_pairs_in_scope/);
+  assertClearanceTotals(nested, 1);
+  assert.equal(nested.threshold_mm, 0);
+  assert.equal(nested.view, undefined);
+  const bases = assertMeasuredPair(nested, repeated, 'pass', 30);
+  assert.equal(bases.first.model, bases.second.model);
+  assert.deepEqual(bases.first.path, repeated.first_path);
+  near(bases.points_mm[0][0], 10);
+  near(bases.points_mm[1][0], 40);
+
+  const threshold = await call('creo_assembly_clearance', { assembly, threshold_mm: 3,
+    first_path: [basePath[0]], second_path: movingPath });
+  assertClearanceTotals(threshold, 1);
+  assertMeasuredPair(threshold, placement, 'pass', 3);
+  const keepout = await call('creo_keepout_check', { assembly, keepout_path: movingPath,
+    under_path: [basePath[0]], threshold_mm: 4 });
+  assertClearanceTotals(keepout, 1);
+  assertMeasuredPair(keepout, placement, 'insufficient', 3);
+
+  const focused = await call('creo_focus_pair', { ...placement, threshold_mm: 4,
+    mode: 'nearest', screenshot: true, report: true });
+  assertClearanceTotals(focused, 1);
+  const gap = assertMeasuredPair(focused, placement, 'insufficient', 3);
+  assert.deepEqual(gap.first.path, basePath);
+  near(gap.points_mm[0][2], 5);
+  near(gap.points_mm[1][2], 8);
+  assert.equal(focused.view?.highlighted, true, JSON.stringify(focused));
+  assert.equal(focused.view.applied, 'nearest');
+  assert.ok(focused.view.zoom > 1 && focused.view.zoom <= 10 + 1e-6, JSON.stringify(focused.view));
+  assert.ok(isAbsolute(focused.screenshot_path));
+  const image = await readFile(focused.screenshot_path);
+  assert.deepEqual([...image.subarray(0, 3)], [0xff, 0xd8, 0xff]);
+  assert.ok(isAbsolute(focused.report.html_path) && isAbsolute(focused.report.json_path));
+  const recorded = JSON.parse(await readFile(focused.report.json_path, 'utf8'));
+  assert.deepEqual(recorded.pairs, focused.pairs);
+  assert.equal(recorded.model.toLowerCase(), assembly);
+  const html = await readFile(focused.report.html_path, 'utf8');
+  assert.ok(html.includes(basePath.join('/')) && html.includes('data:image/jpeg;base64,'));
+  const pairFocus = await call('creo_focus_pair', { ...repeated, mode: 'pair' });
+  assert.equal(pairFocus.view?.highlighted, true, JSON.stringify(pairFocus));
+  assert.ok(['pair', 'fit'].includes(pairFocus.view.applied));
+  assert.equal(pairFocus.screenshot_path, undefined);
+  assert.equal(pairFocus.report, undefined);
+  return focused.report;
+}
+
+async function verifyPenetration(placement) {
+  const { assembly, first_path: basePath, second_path: movingPath } = placement;
+  const all = await call('creo_assembly_clearance', { assembly, threshold_mm: 0.1, screenshot: true, report: true });
+  assertClearanceTotals(all, 6);
+  assert.ok(all.view.highlighted && all.view.captured && all.screenshot_path);
+  assert.ok(['pair', 'fit'].includes(all.view.applied));
+  assert.deepEqual(JSON.parse(await readFile(all.report.json_path, 'utf8')).pairs, all.pairs);
+  assert.equal(all.counts.interference, 1);
+  assert.ok(all.screened_count > 0, JSON.stringify(all));
+  const overlap = assertMeasuredPair(all, placement, 'interference', 0);
+  near(overlap.volume_mm3, 128);
+  assert.equal(overlap.points_mm, null);
+  const withoutPlate = await call('creo_assembly_clearance', { assembly, threshold_mm: 1,
+    exclude_pairs: [{ first_path: movingPath, second_path: basePath }] });
+  assertClearanceTotals(withoutPlate, 5, 1);
+  assert.equal(withoutPlate.counts.interference, 0);
+  const rule = { assembly, keepout_path: movingPath, threshold_mm: 0.1 };
+  const keepout = await call('creo_keepout_check', rule);
+  assertClearanceTotals(keepout, 3);
+  assert.deepEqual(keepout.pairs[0].first.path, movingPath);
+  near(assertMeasuredPair(keepout, placement, 'interference', 0).volume_mm3, 128);
+  const filtered = await call('creo_keepout_check', { ...rule,
+    exclude_pairs: [{ first_path: basePath, second_path: movingPath }] });
+  assertClearanceTotals(filtered, 2, 1);
+  assert.equal(filtered.counts.interference, 0);
+  assert.ok(filtered.pairs[0]?.distance_mm > rule.threshold_mm, JSON.stringify(filtered));
+  assert.ok(filtered.pairs.every(pair => [pair.first, pair.second].every(item => item.path.join('/') !== basePath.join('/'))));
+}
+
+async function verifyClearanceFailures(tag, baseModel, pinModel) {
+  const assembly = `agent_check_${tag}`;
+  const empty = `agent_empty_${tag}`;
+  await call('creo_new_part', { name: empty });
+  await call('creo_save_part', { model: empty });
+  await call('creo_new_assembly', { name: assembly });
+  const add = (component, position) => call('creo_assembly_add_component', { assembly, component, ...position });
+  const base = await add(baseModel, { fixed: true });
+  const pin = await add(pinModel, { translation_x_mm: 2 });
+  const placeholder = await add(empty, { translation_x_mm: 400 });
+  const paths = { assembly, first_path: [base.feature_id], second_path: [pin.feature_id] };
+  const inside = await call('creo_minimum_distance', paths);
+  near(assertMeasuredPair(inside, paths, 'interference', 0).volume_mm3, 5 * Math.PI);
+  await expectError('creo_minimum_distance', { ...paths, second_path: [placeholder.feature_id] }, /require_metric_solid/);
+  const mixed = await call('creo_assembly_clearance', { assembly, threshold_mm: 2 });
+  assert.equal(mixed.complete, false, JSON.stringify(mixed));
+  assert.equal(mixed.counts.failed, 2);
+  assert.equal(mixed.counts.interference, 1);
+  assert.equal(mixed.counts.pass, 0);
+  assert.ok(mixed.pairs.slice(1).every(pair => pair.status === 'failed' && pair.stage && pair.distance_mm === null));
+  await call('creo_save_assembly', { assembly });
+}
+
 async function verifyExtendedAssembly() {
   const tag = Date.now().toString(36);
   const baseModel = `agent_base_${tag}`;
@@ -1317,6 +1559,10 @@ async function verifyExtendedAssembly() {
   await call('creo_new_assembly', { name: assembly });
   const emptyFit = await call('creo_assembly_interference', { assembly });
   assert.equal(emptyFit.pair_count, 0, JSON.stringify(emptyFit));
+  const emptyScan = await call('creo_assembly_clearance', { assembly, threshold_mm: 0, screenshot: true });
+  assertClearanceTotals(emptyScan, 0);
+  assert.equal(emptyScan.screenshot_path, undefined);
+  assert.ok(emptyScan.screenshot_error);
   assert.deepEqual(emptyFit.pairs, []);
   const { feature_id: firstSubId } = await call('creo_assembly_add_component', { assembly, component: subassembly, fixed: true });
   const { feature_id: secondSubId } = await call('creo_assembly_add_component', {
@@ -1350,6 +1596,12 @@ async function verifyExtendedAssembly() {
   near(placedPin.position[3][1], boreFace.axis_origin_mm[1]);
   near(Math.abs(placedPin.position[2][2]), 1);
 
+  const placement = { assembly, first_path: basePath, second_path: [movingId] };
+  const radial = { assembly, first_path: basePath, second_path: [pinId] };
+  const pinGap = await call('creo_minimum_distance', { ...radial, threshold_mm: 1 });
+  assertMeasuredPair(pinGap, radial, 'insufficient', 0.5);
+  const report = await verifyInitialClearances(placement, secondSubId);
+
   const mate = { type: 'mate', assembly_reference: { path: basePath, kind: 'surface', id: assemblyPlane(baseGeometry, 2, 5).id },
     component_reference: { kind: 'surface', id: assemblyPlane(movingGeometry, 2, 0).id } };
   const aligns = [0, 1].map(axis => ({ type: 'align', assembly_reference: assemblyDatum(rootGeometry, axis),
@@ -1366,6 +1618,9 @@ async function verifyExtendedAssembly() {
   const contact = await call('creo_assembly_interference', { assembly });
   assert.equal(contact.pair_count, 0, JSON.stringify(contact));
   assert.deepEqual(contact.pairs, []);
+  const touching = await call('creo_minimum_distance', placement);
+  assertClearanceTotals(touching, 1);
+  assertMeasuredPair(touching, placement, 'contact_candidate', 0);
 
   const offsetMate = { ...mate, type: 'mate_offset', offset_mm: -2 };
   await setPlacement([offsetMate, ...aligns]);
@@ -1391,6 +1646,7 @@ async function verifyExtendedAssembly() {
   assert.deepEqual(new Set(pairPaths), new Set([basePath.join('/'), String(movingId)]));
   assert.deepEqual(new Set([pair.first.model.toLowerCase(), pair.second.model.toLowerCase()]), new Set([baseModel, movingModel]));
   near(pair.volume_mm3, 128);
+  await verifyPenetration(placement);
 
   const bom = await call('creo_assembly_bom', { assembly });
   assert.equal(bom.complete, true, JSON.stringify(bom));
@@ -1429,6 +1685,11 @@ async function verifyExtendedAssembly() {
   assert.equal(display.exploded, true, JSON.stringify(display));
   assert.equal(display.active_name?.toLowerCase(), viewName);
   await expectError('creo_assembly_interference', { assembly }, /require_unexploded_assembly_for_interference/i);
+  for (const [tool, args] of [['creo_minimum_distance', placement], ['creo_focus_pair', placement],
+    ['creo_assembly_clearance', { assembly, threshold_mm: 3 }],
+    ['creo_keepout_check', { assembly, keepout_path: [movingId], threshold_mm: 3 }]]) {
+    await expectError(tool, args, /require_unexploded_assembly/i);
+  }
 
   const updatedMoves = [{ path: [movingId], x_mm: 15, z_mm: 8 }, { path: basePath, y_mm: 25 }];
   await call('creo_assembly_create_exploded_view', { assembly, name: viewName, moves: updatedMoves, replace: true });
@@ -1454,13 +1715,100 @@ async function verifyExtendedAssembly() {
   assertNativeConstraints((await getPlacement()).constraints, [offsetMate, ...aligns]);
   assertNativeConstraints((await call('creo_assembly_get_constraints', { assembly, component_id: pinId })).constraints, insert);
   assert.deepEqual((await call('creo_assembly_bom', { assembly })).items, bom.items);
+  const rechecked = await call('creo_minimum_distance', placement);
+  near(assertMeasuredPair(rechecked, placement, 'interference', 0).volume_mm3, 128);
   await call('creo_assembly_show_exploded_view', { assembly, name: viewName });
   display = await getViews();
   assert.equal(display.exploded, true, JSON.stringify(display));
   assert.equal(display.active_name?.toLowerCase(), viewName);
   await call('creo_assembly_unexplode', { assembly });
   console.log(JSON.stringify({ assembly, path: saved.path, bom_occurrences: bom.occurrences.length,
-    volume_mm3: pair.volume_mm3, exploded_view: viewName }));
+    volume_mm3: pair.volume_mm3, exploded_view: viewName, report }));
+  await verifyClearanceFailures(tag, baseModel, pinModel);
+}
+
+async function verifyReleaseFiles(result, suffixes) {
+  assert.equal(result.complete, true);
+  const manifest = JSON.parse(await readFile(result.manifest_path, 'utf8'));
+  assert.deepEqual(manifest.files, result.files);
+  assert.equal(manifest.snapshot_id, result.snapshot_id);
+  for (const suffix of suffixes) assert.ok(result.files.some(item => item.name.toLowerCase().endsWith(suffix)), suffix);
+  for (const item of result.files) {
+    const bytes = await readFile(join(result.directory, item.name));
+    assert.equal(bytes.length, item.bytes);
+    assert.equal(createHash('sha256').update(bytes).digest('hex'), item.sha256);
+    if (/\.stp$/i.test(item.name)) assert.match(bytes.toString('ascii'), /ISO-10303-21;[\s\S]+END-ISO-10303-21;/);
+    if (/\.igs$/i.test(item.name)) assert.ok(bytes.length > 320);
+    if (/\.pdf$/i.test(item.name)) assert.equal(bytes.toString('ascii', 0, 5), '%PDF-');
+    if (/\.stl$/i.test(item.name)) {
+      const triangles = bytes.readUInt32LE(80);
+      assert.ok(triangles > 0);
+      assert.equal(bytes.length, 84 + 50 * triangles);
+    }
+  }
+  assert.equal((await readFile(result.zip_path)).readUInt32LE(), 0x04034b50);
+}
+
+async function verifyPublication() {
+  const tag = Date.now().toString(36);
+  const model = `agent_release_${tag}`;
+  await call('creo_new_part', { name: model });
+  await expectError('creo_export_model', { model, format: 'step' }, /require_exportable_model_geometry/);
+  const sketch = await call('creo_rectangle_sketch', { model, width_mm: 100, height_mm: 70 });
+  const body = await call('creo_extrude', { model, sketch_id: sketch.feature_id, depth_mm: 12 });
+  await call('creo_through_hole', { model, extrude_id: body.feature_id, x_mm: -36, y_mm: 22, diameter_mm: 6 });
+  await call('creo_save_part', { model });
+  const initial = await call('creo_model_snapshot', { model, label: '修改前' });
+  const recorded = JSON.parse(await readFile(initial.json_path, 'utf8'));
+  assert.equal(recorded.modified, false);
+  assert.equal(recorded.volume_mm3, undefined);
+  const width = dimension(feature(recorded, sketch.feature_id, 'sketch'), 'RECT_WIDTH_');
+  await call('creo_redefine_features', { model, preview: false, changes: [
+    { feature_id: sketch.feature_id, dimension_id: width.id, expected_value: 100, value_mm: 105 }] });
+  await call('creo_save_part', { model });
+  const part = await call('creo_release_package', { model, label: '修改后', formats: ['native', 'step', 'iges', 'stl', 'drawing'] });
+  assert.notEqual(part.version_stamp, initial.version_stamp);
+  const drawing = part.operations.find(item => item.format === 'drawing');
+  assert.equal(drawing.view_count, 3);
+  assert.equal(drawing.dimension_count, 3);
+  await verifyReleaseFiles(part, ['.prt.1', '.stp', '.igs', '.stl', '.drw.1', '.pdf', 'summary.html', 'snapshot.json']);
+  const status = await call('creo_status');
+  assert.equal(status.active_model?.toLowerCase(), model);
+  assert.equal(status.active_modified, false);
+  const diff = await call('creo_compare_snapshots', { before_id: initial.snapshot_id, after_id: part.snapshot_id });
+  const change = diff.changes.find(item => item.dimension_id === width.id && item.feature_id === sketch.feature_id);
+  near(change.before.value, 100);
+  near(change.after.value, 105);
+  assert.match(await readFile(diff.html_path, 'utf8'), /修改前/);
+  await call('creo_open_part', { name: model, reload: true });
+  const standalone = await call('creo_export_model', { model, format: 'native' });
+  assert.match(standalone.path, /\.prt\.\d+$/i);
+
+  const assembly = `agent_pack_${tag}`;
+  const target = { model: assembly, model_type: 'assembly' };
+  await call('creo_new_assembly', { name: assembly });
+  await call('creo_assembly_add_component', { assembly, component: model, fixed: true });
+  const baseline = await call('creo_model_snapshot', target);
+  const moved = await call('creo_assembly_add_component', { assembly, component: model, translation_z_mm: 30 });
+  await call('creo_save_assembly', { assembly });
+  const bom = await call('creo_export_bom', { assembly });
+  assert.equal(bom.item_count, 1);
+  assert.equal(bom.occurrence_count, 2);
+  assert.equal((await readFile(bom.xlsx_path)).readUInt32LE(), 0x04034b50);
+  const details = JSON.parse(await readFile(bom.json_path, 'utf8'));
+  assert.equal(details.items[0].quantity, 2);
+  assert.equal(details.occurrences[1].mass_kg, undefined);
+  near(details.occurrences[1].position[3][2], 30);
+  const packed = await call('creo_release_package', target);
+  await verifyReleaseFiles(packed, ['.asm.1', '.prt.1', '.drw.1', '.pdf', '.stp', '.igs', 'bom.xlsx', 'instances.csv']);
+  const delta = await call('creo_compare_snapshots', { before_id: baseline.snapshot_id, after_id: packed.snapshot_id });
+  assert.equal(delta.counts.added, 1);
+  assert.deepEqual(delta.changes.find(item => item.change === 'added').path, [moved.feature_id]);
+  assert.equal((await call('creo_status')).active_modified, false);
+  const mass = await call('creo_export_bom', { assembly, include_mass: true });
+  const raw = JSON.parse(await readFile(mass.json_path, 'utf8'));
+  assert.ok(raw.occurrences.every(item => item.density_status));
+  console.log(JSON.stringify({ model, assembly, part: part.zip_path, package: packed.zip_path, diff: diff.html_path }));
 }
 
 try {
@@ -1468,7 +1816,7 @@ try {
     protocolVersion: '2024-11-05', capabilities: {}, clientInfo: { name: 'creo2-smoke', version: '1.0.0' },
   });
   assert.equal(setup.protocolVersion, '2024-11-05');
-  assert.equal(setup.serverInfo.version, '1.9.0');
+  assert.equal(setup.serverInfo.version, '2.2.0');
   server.stdin.write('{"jsonrpc":"2.0","method":"notifications/initialized"}\n');
   const available = await rpc('tools/list');
   for (const name of ['creo_status', 'creo_new_part', 'creo_rectangle_sketch', 'creo_extrude', 'creo_through_hole', 'creo_hole',
@@ -1479,14 +1827,40 @@ try {
     'creo_new_assembly', 'creo_assembly_add_component', 'creo_assembly_inspect', 'creo_save_assembly', 'creo_open_assembly',
     'creo_assembly_geometry', 'creo_assembly_set_constraints', 'creo_assembly_get_constraints', 'creo_assembly_bom',
     'creo_assembly_interference', 'creo_assembly_create_exploded_view', 'creo_assembly_show_exploded_view',
+    'creo_minimum_distance', 'creo_assembly_clearance', 'creo_keepout_check', 'creo_focus_pair',
+    'creo_export_bom', 'creo_model_snapshot', 'creo_compare_snapshots', 'creo_export_model', 'creo_create_drawing', 'creo_release_package',
+    'creo_sketch_constraints', 'creo_sheet_metal_info', 'creo_redefine_features', 'creo_set_sketch_ratio', 'creo_flip_extrusion',
+    'creo_copy_part', 'creo_feature_state', 'creo_linear_pattern', 'creo_mirror_quilt', 'creo_ring_sketch', 'creo_thicken',
     'creo_assembly_unexplode', 'creo_assembly_exploded_views', 'creo_view_focus', 'creo_model_parameters',
     'creo_assembly_tree', 'creo_component_search', 'creo_component_transform', 'creo_component_coordinates',
     'creo_component_bounds', 'creo_component_mass_properties', 'creo_assembly_mass_properties', 'creo_part_mass_properties']) {
     assert.ok(available.tools.some(tool => tool.name === name), name);
   }
-  assert.equal(available.tools.length, 52);
+  assert.equal(available.tools.length, 73);
   const fields = name => available.tools.find(tool => tool.name === name).inputSchema.properties;
   const hyphenated = 'ASM-FIXTURE-B-20261218';
+  const distanceArgs = { assembly: hyphenated, first_path: [1, 9], second_path: [2, 9] };
+  for (const name of ['creo_minimum_distance', 'creo_focus_pair', 'creo_assembly_clearance', 'creo_keepout_check']) {
+    const schema = fields(name);
+    assert.match(hyphenated, new RegExp(schema.assembly.pattern));
+    assert.equal(schema.report.type, 'boolean');
+    assert.equal(schema.screenshot.type, 'boolean');
+    assert.equal(schema.threshold_mm.minimum, 0);
+  }
+  for (const name of ['creo_minimum_distance', 'creo_focus_pair']) {
+    assert.equal(fields(name).threshold_mm.default, 0);
+    await expectError(name, { ...distanceArgs, first_path: [] }, /first_path/i);
+    await expectError(name, { ...distanceArgs, second_path: [0] }, /second_path/i);
+    await expectError(name, { ...distanceArgs, screenshot: 'yes' }, /screenshot/i);
+    await expectError(name, { ...distanceArgs, threshold_mm: -1 }, /threshold_mm/i);
+  }
+  await expectError('creo_focus_pair', { ...distanceArgs, mode: 'all' }, /mode/i);
+  await expectError('creo_assembly_clearance', { assembly: hyphenated }, /threshold_mm/i);
+  await expectError('creo_assembly_clearance', { assembly: hyphenated, threshold_mm: 3,
+    exclude_pairs: [{ first_path: [1], second_path: [] }] }, /second_path/i);
+  await expectError('creo_keepout_check', { assembly: hyphenated, keepout_path: [], threshold_mm: 2 }, /keepout_path/i);
+  await expectError('creo_keepout_check', { assembly: hyphenated, keepout_path: [1], threshold_mm: 2,
+    under_path: Array(26).fill(1) }, /under_path/i);
   for (const field of [fields('creo_assembly_inspect').assembly, fields('creo_assembly_bom').assembly,
     fields('creo_assembly_add_component').component, fields('creo_inspect').model, fields('creo_new_part').name]) {
     assert.match(hyphenated, new RegExp(field.pattern));
@@ -1574,8 +1948,35 @@ try {
 
   const status = await call('creo_status');
   const assemblyOnly = process.env.CREO2_ASSEMBLY_ONLY === '1';
-  if (process.env.CREO2_LIVE_TEST !== '1' && !assemblyOnly) {
+  const editingOnly = process.env.CREO2_EDIT_ONLY === '1';
+  const deliveryOnly = process.env.CREO2_DELIVERY_ONLY === '1';
+  const reopenAssembly = process.env.CREO2_REOPEN_ASSEMBLY;
+  if (reopenAssembly) {
+    assert.equal(status.connected, true, JSON.stringify(status));
+    assert.equal(status.bridge_version, setup.serverInfo.version);
+    const assembly = reopenAssembly;
+    await call('creo_open_assembly', { assembly });
+    const bom = await call('creo_assembly_bom', { assembly });
+    assert.equal(bom.complete, true);
+    const parts = bom.items.filter(item => item.model_type === 'part');
+    assert.ok(parts.length);
+    for (const { model, quantity, available_quantity } of parts) {
+      assert.equal(available_quantity, quantity, model);
+      await call('creo_open_part', { name: model });
+      assert.equal((await call('creo_status')).active_model?.toUpperCase(), model.toUpperCase());
+    }
+    await call('creo_open_assembly', { assembly });
+    assert.deepEqual((await call('creo_assembly_bom', { assembly })).items, bom.items);
+    console.log(JSON.stringify({ assembly, reopened_parts: parts.map(item => item.model) }));
+  } else if (process.env.CREO2_LIVE_TEST !== '1' && !assemblyOnly && !editingOnly && !deliveryOnly) {
     console.log('MCP handshake, tool list and validation passed. Live modeling skipped.');
+  } else if (deliveryOnly) {
+    assert.equal(status.bridge_version, setup.serverInfo.version);
+    await verifyPublication();
+  } else if (editingOnly) {
+    assert.equal(status.bridge_version, setup.serverInfo.version);
+    await verifyEditing();
+    await verifySheetMetal();
   } else if (assemblyOnly) {
     assert.equal(status.connected, true, JSON.stringify(status));
     assert.equal(status.protocol, 9);
@@ -1587,6 +1988,7 @@ try {
     assert.equal(status.protocol, 9);
     assert.equal(status.bridge_version, setup.serverInfo.version);
     const bracket = await verifyPlanarBracket();
+    await verifyEditing();
     await verifyPlanarHoles(bracket);
     await verifyFaceHolePattern();
     await verifyPlanarDatumSketches();
@@ -1755,6 +2157,7 @@ try {
     await verifyFlange();
     await verifyAssembly();
     await verifyExtendedAssembly();
+    await verifyPublication();
     await call('creo_open_part', { name: bracket });
   }
 } finally {

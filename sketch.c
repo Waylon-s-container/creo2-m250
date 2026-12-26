@@ -6,7 +6,7 @@
 #include <stdlib.h>
 #include <wchar.h>
 
-#include "bridge.h"
+#include "feature_edit.h"
 
 #include <ProArray.h>
 #include <ProContour.h>
@@ -1065,6 +1065,7 @@ typedef struct CircularProfile {
     double radius;
     double start;
     double sweep;
+    double inner_radius;
 } CircularProfile;
 
 typedef struct CircularDimension {
@@ -1099,7 +1100,7 @@ static ProError build_circular_section(ProSection section, ProSelection *planes,
     ProWSecerror errors = NULL;
     ProError status;
     int projections[2], offsets[2];
-    int axis, entity;
+    int axis, entity, inner;
     double distances[2], start, cosine, sine, mid, value;
 
     TRY(sketch_location(section, frame, location));
@@ -1108,6 +1109,7 @@ static ProError build_circular_section(ProSection section, ProSelection *planes,
     to_sketch(location, frame, profile->center[0], profile->center[1], center);
 
     if (profile->sweep == 0.0) {
+        if (profile->inner_radius > 0.0) TRY(ProSectionIntentManagerModeSet(section, PRO_B_TRUE));
         BridgeSetStage("draw the circle and create its diameter dimension");
         circle.type = PRO_2D_CIRCLE;
         circle.radius = profile->radius;
@@ -1117,6 +1119,15 @@ static ProError build_circular_section(ProSection section, ProSelection *planes,
         to_sketch(location, frame, profile->center[0] + profile->radius * 1.3,
                   profile->center[1] + profile->radius * 0.8, label);
         TRY(ProSecdimCreate(section, &entity, &whole, 1, PRO_TK_DIM_DIA, label, &dimensions[0].section_id));
+        if (profile->inner_radius > 0.0) {
+            BridgeSetStage("constrain_concentric_ring_profile");
+            circle.radius = profile->inner_radius;
+            TRY(ProSectionEntityAdd(section, (Pro2dEntdef *)&circle, &inner));
+            TRY(constrain_entities(section, entity, PRO_ENT_CENTER, inner, PRO_ENT_CENTER, center, PRO_CONSTRAINT_SAME_POINT));
+            label[0] = center[0] - 1.2 * profile->radius;
+            label[1] = center[1] - 0.7 * profile->radius;
+            TRY(ProSecdimCreate(section, &inner, &whole, 1, PRO_TK_DIM_DIA, label, &dimensions[1].section_id));
+        }
     } else {
         BridgeSetStage("draw the arc and create its radius dimension");
         start = profile->start;
@@ -1148,6 +1159,7 @@ static ProError build_circular_section(ProSection section, ProSelection *planes,
 
     TRY(dimension_center(section, projections, entity, center, profile->radius * 1.4, offsets, distances));
 
+    if (profile->inner_radius > 0.0) TRY(ProSectionIntentManagerModeSet(section, PRO_B_FALSE));
     BridgeSetStage("solve the dimensioned circular sketch");
     TRY(ProSecerrorAlloc(&errors));
     status = ProSectionAutodim(section, &errors);
@@ -1158,6 +1170,7 @@ static ProError build_circular_section(ProSection section, ProSelection *planes,
 
     BridgeSetStage("set the exact circular sketch dimensions");
     TRY(ProSecdimValueSet(section, dimensions[0].section_id, dimensions[0].value));
+    if (profile->inner_radius > 0.0) TRY(ProSecdimValueSet(section, dimensions[1].section_id, dimensions[1].value));
     if (profile->sweep > 0.0) {
         TRY(ProSecdimValueGet(section, dimensions[1].section_id, &value));
         value = fabs(value - dimensions[1].value) < fabs(value - profile->sweep) ? dimensions[1].value : profile->sweep;
@@ -1259,7 +1272,8 @@ static ProError verify_circular_curve(ProGeomitem *item, ProError status, ProApp
     TRY(ProCurveLengthEval(curve, &length));
     model_point(check->frame, profile->center[0], profile->center[1], expected_center);
     if (!near_model_point(center, expected_center, tolerance) ||
-        !(fabs(radius - profile->radius) <= tolerance) || !_finite(length) || length <= 0.0) {
+        (fabs(radius - profile->radius) > tolerance &&
+         (profile->inner_radius <= 0.0 || fabs(radius - profile->inner_radius) > tolerance)) || !_finite(radius) || !_finite(length) || length <= 0.0) {
         sprintf_s(detail, sizeof(detail), "verify circular geometry: center (%.12g, %.12g, %.12g), radius %.12g; expected center (%.12g, %.12g, %.12g), radius %.12g",
                   center[0], center[1], center[2], radius,
                   expected_center[0], expected_center[1], expected_center[2], profile->radius);
@@ -1340,7 +1354,8 @@ static ProError create_circular_sketch(ProSolid solid, const CircularProfile *pr
     TRY(ProFeatureSectionCopy(&created, 0, &saved_section));
     TRY(ProSectionShapeGet(saved_section, &shape));
     if (feature_type != PRO_FEAT_CURVE ||
-        shape != (profile->sweep > 0.0 ? PRO_SECSHAPE_1_OPEN_LOOP : PRO_SECSHAPE_1_CLOSED_LOOP)) {
+        shape != (profile->sweep > 0.0 ? PRO_SECSHAPE_1_OPEN_LOOP :
+                  profile->inner_radius > 0.0 ? PRO_SECSHAPE_MULTI_CLOSED_LOOPS : PRO_SECSHAPE_1_CLOSED_LOOP)) {
         status = PRO_TK_INVALID_TYPE;
         goto cleanup;
     }
@@ -1349,7 +1364,7 @@ static ProError create_circular_sketch(ProSolid solid, const CircularProfile *pr
     curve_check.profile = profile;
     curve_check.frame = &support.frame;
     TRY(ProFeatureGeomitemVisit(&created, PRO_CURVE, verify_circular_curve, NULL, &curve_check));
-    expected_length = profile->radius * (profile->sweep > 0.0 ? profile->sweep : 2.0 * SKETCH_PI);
+    expected_length = (profile->radius + profile->inner_radius) * (profile->sweep > 0.0 ? profile->sweep : 2.0 * SKETCH_PI);
     if (curve_check.first.owner == NULL ||
         fabs(curve_check.total_length - expected_length) > expected_length * 1e-8 + 1e-5) {
         BridgeSetStage("verify the completed circular profile length");
@@ -1397,6 +1412,23 @@ ProError BridgeCircleSketchCreate(ProSolid solid, double center_x, double center
     profile.radius = diameter_mm / 2.0;
     dimension.value = diameter_mm;
     return create_circular_sketch(solid, &profile, &dimension, 1, placement, feature, curve_id);
+}
+
+ProError BridgeRingSketchCreate(ProSolid solid, double center_x, double center_y, double outer, double inner,
+                                 const BridgeSketchPlacement *placement, ProFeature *feature)
+{
+    CircularProfile profile = { 0 };
+    CircularDimension dimensions[] = { { -1, "OUTER_DIAMETER", PRODIMTYPE_DIAMETER, 0.0 },
+                                       { -1, "INNER_DIAMETER", PRODIMTYPE_DIAMETER, 0.0 } };
+    int curve;
+    if (!_finite(inner) || inner <= 0 || inner >= outer) return PRO_TK_BAD_INPUTS;
+    profile.center[0] = center_x;
+    profile.center[1] = center_y;
+    profile.radius = outer / 2.0;
+    profile.inner_radius = inner / 2.0;
+    dimensions[0].value = outer;
+    dimensions[1].value = inner;
+    return create_circular_sketch(solid, &profile, dimensions, 2, placement, feature, &curve);
 }
 
 ProError BridgeArcSketchCreate(ProSolid solid, double center_x, double center_y, double radius_mm,
@@ -1539,6 +1571,82 @@ cleanup:
     return status;
 }
 
+static ProError extrusion_side(ProFeature *feature, int *side)
+{
+    ProElement tree = NULL, element;
+    ProElempath path = NULL;
+    ProElempathItem item;
+    ProError status;
+    int value;
+    BridgeSetStage("read_extrusion_feature_form");
+    TRY(ProFeatureElemtreeExtract(feature, NULL, PRO_FEAT_EXTRACT_NO_OPTS, &tree));
+    TRY(ProElempathAlloc(&path));
+    item.type = PRO_ELEM_PATH_ITEM_TYPE_ID;
+    item.path_item.elem_id = PRO_E_FEATURE_FORM;
+    TRY(ProElempathDataSet(path, &item, 1));
+    TRY(ProElemtreeElementGet(tree, path, &element));
+    TRY(ProElementIntegerGet(element, NULL, &value));
+    if (value != PRO_EXTRUDE) { status = PRO_TK_INVALID_TYPE; goto cleanup; }
+    BridgeSetStage("read_extrusion_native_side");
+    TRY(ProElempathFree(&path));
+    TRY(ProElempathAlloc(&path));
+    item.path_item.elem_id = PRO_E_STD_DIRECTION;
+    TRY(ProElempathDataSet(path, &item, 1));
+    TRY(ProElemtreeElementGet(tree, path, &element));
+    TRY(ProElementIntegerGet(element, NULL, side));
+    if (*side != PRO_EXT_CR_IN_SIDE_ONE && *side != PRO_EXT_CR_IN_SIDE_TWO) status = PRO_TK_INVALID_TYPE;
+cleanup:
+    if (tree) ProFeatureElemtreeFree(feature, tree);
+    if (path) ProElempathFree(&path);
+    return status;
+}
+
+ProError BridgeFlipExtrusion(ProSolid solid, int id, int preview)
+{
+    ProFeature feature;
+    ProFeattype type;
+    ProBoolean readonly;
+    ProFeatureCreateOptions *options = NULL;
+    int *children = NULL, count, before, after, index;
+    ProError status;
+    BridgeSetStage("check_independent_extrusion_direction");
+    TRY(ProFeatureInit(solid, id, &feature));
+    TRY(ProFeatureTypeGet(&feature, &type));
+    TRY(ProFeatureIsReadonly(&feature, &readonly));
+    if (readonly || (type != PRO_FEAT_PROTRUSION && type != PRO_FEAT_FIRST_FEAT && type != PRO_FEAT_DATUM_SURF))
+        return PRO_TK_INVALID_TYPE;
+    TRY(check_active(&feature));
+    TRY(extrusion_side(&feature, &before));
+    BridgeSetStage("read_extrusion_child_ids");
+    TRY(ProFeatureChildrenGet(&feature, &children, &count));
+    ReplyAdd(",\"feature_id\":%d,\"preview\":%s,\"previous_side\":%d,\"target_side\":%d,\"blocking_ids\":[",
+             id, preview ? "true" : "false", before, -before);
+    for (index = 0; index < count; ++index) ReplyAdd("%s%d", index ? "," : "", children[index]);
+    ReplyAdd("]");
+    if (preview) goto cleanup;
+    BridgeSetStage("extrusion_must_have_no_children");
+    if (count) { status = PRO_TK_BAD_CONTEXT; goto cleanup; }
+    TRY(ProArrayAlloc(1, sizeof(*options), 1, (ProArray *)&options));
+    options[0] = PRO_FEAT_CR_NO_OPTS;
+    BridgeSetStage("redefine_extrusion_side");
+    status = reverse_extrusion(&feature, options);
+    if (status == PRO_TK_NO_ERROR) status = BridgeRegenVerified(solid);
+    if (extrusion_side(&feature, &after) != PRO_TK_NO_ERROR) {
+        BridgeSetStage("extrusion_side_unknown_after_edit");
+        status = PRO_TK_GENERAL_ERROR;
+    } else if (status != PRO_TK_NO_ERROR && before != after) {
+        if (reverse_extrusion(&feature, options) != PRO_TK_NO_ERROR || BridgeRegenVerified(solid) != PRO_TK_NO_ERROR ||
+            extrusion_side(&feature, &after) != PRO_TK_NO_ERROR || before != after) {
+            BridgeSetStage("extrusion_direction_rollback_failed");
+            status = PRO_TK_GENERAL_ERROR;
+        }
+    } else if (status == PRO_TK_NO_ERROR && after != -before) status = PRO_TK_NO_CHANGE;
+cleanup:
+    if (children) ProArrayFree((ProArray *)&children);
+    if (options) ProArrayFree((ProArray *)&options);
+    return status;
+}
+
 static ProError verify_sketch_parent(ProFeature *extrusion, int sketch_id)
 {
     int *parents = NULL;
@@ -1586,7 +1694,7 @@ ProError BridgeExtrudeCreate(ProSolid solid, int sketch_id, double depth_mm,
     TRY(ProFeatureSectionCopy(&sketch, 0, &sketch_section));
     TRY(ProSectionLocationGet(sketch_section, location));
     TRY(ProSectionShapeGet(sketch_section, &shape));
-    if (shape != PRO_SECSHAPE_1_CLOSED_LOOP) {
+    if (shape != PRO_SECSHAPE_1_CLOSED_LOOP && shape != PRO_SECSHAPE_MULTI_CLOSED_LOOPS) {
         status = PRO_TK_BAD_INPUTS;
         goto cleanup;
     }

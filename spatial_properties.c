@@ -33,12 +33,12 @@ static void ReplyBounds(const char *key, const Pro3dPnt bounds[2])
     ReplyAdd("}");
 }
 
-ProError BridgeReadBounds(ProSolid solid, const ProMatrix to_root)
+ProError BridgeComputeBounds(ProSolid solid, const ProMatrix to_root, Pro3dPnt local[2], Pro3dPnt root[2])
 {
-    Pro3dPnt local[2], root[2], corner, transformed, size;
+    Pro3dPnt corner, transformed;
     int index, axis;
     ProError status;
-    if (!solid || !to_root) return PRO_TK_BAD_INPUTS;
+    if (!solid || !to_root || !local || !root) return PRO_TK_BAD_INPUTS;
     BridgeSetStage("read_solid_regeneration_outline");
     status = ProSolidOutlineGet(solid, local);
     if (status != PRO_TK_NO_ERROR) return status;
@@ -57,6 +57,15 @@ ProError BridgeReadBounds(ProSolid solid, const ProMatrix to_root)
             if (transformed[axis] > root[1][axis]) root[1][axis] = transformed[axis];
         }
     }
+    return PRO_TK_NO_ERROR;
+}
+
+ProError BridgeReadBounds(ProSolid solid, const ProMatrix to_root)
+{
+    Pro3dPnt local[2], root[2], size;
+    int axis;
+    ProError status = BridgeComputeBounds(solid, to_root, local, root);
+    if (status != PRO_TK_NO_ERROR) return status;
     for (axis = 0; axis < 3; ++axis) size[axis] = root[1][axis] - root[0][axis];
     if (!FiniteVector(size)) return PRO_TK_INVALID_MATRIX;
     ReplyAdd(",\"bounds_method\":\"transformed_local_outline_corners\"");

@@ -3,7 +3,9 @@
 #include <stdio.h>
 #include <wchar.h>
 
-#include "bridge.h"
+#include "feature_edit.h"
+#include <ProQuilt.h>
+#include <ProThicken.h>
 
 #include <ProArray.h>
 #include <ProContour.h>
@@ -268,7 +270,8 @@ cleanup:
     return status;
 }
 
-static ProError create_surface(ProSolid solid, int sketch_id, double depth_mm, int *feature_id)
+static ProError create_surface(ProSolid solid, int sketch_id, double depth_mm,
+                               BridgeExtrudeDirection direction, int *feature_id)
 {
     ProFeature sketch, created = { 0 };
     ProFeattype type;
@@ -284,18 +287,19 @@ static ProError create_surface(ProSolid solid, int sketch_id, double depth_mm, i
     ProError status, rollback;
     QuiltGeometry geometry = { 0 };
     char detail[160];
-    int axis, flip_direction = 0;
+    int axis, sign, flip_direction = 0;
 
     if (solid == NULL || feature_id == NULL || sketch_id <= 0) return PRO_TK_BAD_INPUTS;
 
-    BridgeSetStage("validate the active planar closed sketch for the surface");
+    BridgeSetStage("validate the active planar sketch for the surface");
     TRY(ProFeatureInit(solid, sketch_id, &sketch));
     TRY(ProFeatureTypeGet(&sketch, &type));
     if (type != PRO_FEAT_CURVE) return PRO_TK_INVALID_TYPE;
     TRY(check_active_feature(&sketch));
     TRY(ProFeatureSectionCopy(&sketch, 0, &section));
     TRY(ProSectionShapeGet(section, &shape));
-    if (shape != PRO_SECSHAPE_1_CLOSED_LOOP && shape != PRO_SECSHAPE_MULTI_CLOSED_LOOPS) {
+    if (shape != PRO_SECSHAPE_1_CLOSED_LOOP && shape != PRO_SECSHAPE_MULTI_CLOSED_LOOPS &&
+        !(depth_mm > 0.0 && shape == PRO_SECSHAPE_1_OPEN_LOOP)) {
         status = PRO_TK_BAD_INPUTS;
         goto cleanup;
     }
@@ -303,7 +307,8 @@ static ProError create_surface(ProSolid solid, int sketch_id, double depth_mm, i
     geometry.depth = depth_mm;
     if (depth_mm > 0.0) {
         TRY(ProSectionLocationGet(section, location));
-        flip_direction = location[2][2] < -(1.0 - 1e-9);
+        TRY(BridgeResolveExtrudeDirection(location, direction, &sign));
+        flip_direction = sign < 0;
         for (axis = 0; axis < 3; ++axis) {
             geometry.origin[axis] = location[3][axis];
             geometry.direction[axis] = flip_direction ? -location[2][axis] : location[2][axis];
@@ -389,11 +394,72 @@ cleanup:
 
 ProError BridgeFillSurfaceCreate(ProSolid solid, int sketch_id, int *feature_id)
 {
-    return create_surface(solid, sketch_id, 0.0, feature_id);
+    return create_surface(solid, sketch_id, 0.0, BRIDGE_EXTRUDE_DEFAULT, feature_id);
 }
 
-ProError BridgeExtrudeSurfaceCreate(ProSolid solid, int sketch_id, double depth_mm, int *feature_id)
+ProError BridgeExtrudeSurfaceCreate(ProSolid solid, int sketch_id, double depth_mm,
+                                    BridgeExtrudeDirection direction, int *feature_id)
 {
     if (!_finite(depth_mm) || depth_mm <= 0.0) return PRO_TK_BAD_INPUTS;
-    return create_surface(solid, sketch_id, depth_mm, feature_id);
+    return create_surface(solid, sketch_id, depth_mm, direction, feature_id);
+}
+
+ProError BridgeThicken(ProSolid solid, int quilt_id, double thickness, int side, int *id)
+{
+    ProFeature created = {0};
+    ProModelitem owner, quilt;
+    ProQuilt handle;
+    ProSelection target = NULL, source = NULL;
+    ProReference reference = NULL;
+    ProElement tree = NULL, element;
+    ProFeatureCreateOptions *options = NULL;
+    ProFeatureDeleteOptions deletion[] = {PRO_FEAT_DELETE_NO_OPTS};
+    ProErrorlist errors = {0};
+    ProMassProperty before, after;
+    ProMdlsubtype subtype;
+    ProError status;
+    if (!solid || !id || side < -1 || side > 1 || !_finite(thickness) || thickness <= 0) return PRO_TK_BAD_INPUTS;
+    BridgeSetStage("select_part_quilt_to_thicken");
+    TRY(ProMdlSubtypeGet((ProMdl)solid, &subtype));
+    if (subtype == PROMDLSTYPE_PART_SHEETMETAL) return PRO_TK_INVALID_TYPE;
+    TRY(ProSolidMassPropertyGet(solid, NULL, &before));
+    TRY(ProQuiltInit(solid, quilt_id, &handle));
+    TRY(ProModelitemInit((ProMdl)solid, quilt_id, PRO_QUILT, &quilt));
+    TRY(ProSelectionAlloc(NULL, &quilt, &source));
+    TRY(ProSelectionToReference(source, &reference));
+    TRY(ProMdlToModelitem((ProMdl)solid, &owner));
+    TRY(ProSelectionAlloc(NULL, &owner, &target));
+    BridgeSetStage("define_native_thicken_feature");
+    TRY(ProElementAlloc(PRO_E_FEATURE_TREE, &tree));
+    TRY(add_integer(tree, PRO_E_FEATURE_TYPE, PRO_FEAT_PROTRUSION));
+    TRY(add_integer(tree, PRO_E_FEATURE_FORM, PRO_USE_SURFS));
+    TRY(add_integer(tree, PRO_E_FEAT_FORM_ALWAYS_THIN, PRO_THIN));
+    TRY(add_compound(tree, PRO_E_STD_USEQLT_QLT, &element));
+    TRY(ProElementReferenceSet(element, reference));
+    TRY(add_integer(tree, PRO_E_STD_USEQLT_SIDE, side));
+    TRY(add_compound(tree, PRO_E_THICKNESS, &element));
+    TRY(ProElementDecimalsSet(element, 8));
+    TRY(ProElementDoubleSet(element, thickness));
+    TRY(ProArrayAlloc(1, sizeof(*options), 1, (ProArray *)&options));
+    options[0] = PRO_FEAT_CR_NO_OPTS;
+    BridgeSetStage("create_native_thicken_feature");
+    TRY(ProFeatureWithoptionsCreate(target, tree, options, PRO_REGEN_NO_RESOLVE_MODE | PRO_REGEN_UNDO_IF_FAIL, &created, &errors));
+    BridgeSetStage("verify_thickened_volume");
+    TRY(check_active_feature(&created));
+    TRY(ProSolidMassPropertyGet(solid, NULL, &after));
+    if (!_finite(after.volume) || !(after.volume > before.volume)) { status = PRO_TK_NOT_VALID; goto cleanup; }
+    ReplyAdd(",\"volume_added_mm3\":%.17g", after.volume - before.volume);
+    *id = created.id;
+cleanup:
+    if (status != PRO_TK_NO_ERROR && created.id > 0 &&
+        ProFeatureDelete(solid, &created.id, 1, deletion, 1) != PRO_TK_NO_ERROR) {
+        BridgeSetStage("thicken_rollback_failed");
+        status = PRO_TK_GENERAL_ERROR;
+    }
+    if (options) ProArrayFree((ProArray *)&options);
+    if (tree) ProElementFree(&tree);
+    if (reference) ProReferenceFree(reference);
+    if (source) ProSelectionFree(&source);
+    if (target) ProSelectionFree(&target);
+    return status;
 }

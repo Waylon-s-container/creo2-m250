@@ -34,20 +34,26 @@
 #include <ProPattern.h>
 #include <ProQuilt.h>
 #include <ProRegularUnbend.h>
+#include <ProRelSet.h>
 #include <ProSection.h>
 #include <ProSheetmetal.h>
 #include <ProSurface.h>
 #include <ProUtil.h>
+#include <ProVerstamp.h>
 #include <ProWindows.h>
 #include "bridge.h"
 #include "model_parameters.h"
 #include "spatial_properties.h"
 #include "view_focus.h"
+#include "clearance.h"
+#include "feature_edit.h"
+#include "pattern_edit.h"
+#include "delivery.h"
 
 #define REQUEST_SIZE 16384
 #define RESPONSE_SIZE (2 * 1024 * 1024)
 #define BRIDGE_PROTOCOL 9
-#define BRIDGE_VERSION "1.9.0"
+#define BRIDGE_VERSION "2.2.0"
 #define CONSTRAINT_FIELDS 9
 #define EXPLODE_MOVE_FIELDS 4
 #define REQUEST_FIELDS (3 + BRIDGE_MAX_CONSTRAINTS * CONSTRAINT_FIELDS)
@@ -90,10 +96,17 @@ static int response_full;
 static const char *follow_mode = "auto";
 static int repaint_window = PRO_VALUE_UNUSED;
 static ProMdl repaint_model;
+static const ProMatrix identity_frame = {{1, 0, 0, 0}, {0, 1, 0, 0}, {0, 0, 1, 0}, {0, 0, 0, 1}};
+static void ReplyVersionStamp(ProMdl model);
 
 void BridgeSetStage(const char *stage)
 {
     strncpy_s(current_stage, sizeof(current_stage), stage, _TRUNCATE);
+}
+
+const char *BridgeCurrentStage(void)
+{
+    return current_stage;
 }
 
 static void ReplyReset(void)
@@ -365,10 +378,11 @@ static ProError ConfirmMetric(ProMdl model)
 static void ReplyFocus(ProMdl model, ProError status, const BridgeFocusResult *focus)
 {
     ReplyAdd(",\"view\":{\"applied\":\"%s\",\"zoom\":%.17g,\"follow\":\"%s\",\"window_id\":%d,"
-             "\"fallback_code\":%d,\"activation_code\":%d,\"code\":%d}",
+             "\"fallback_code\":%d,\"activation_code\":%d,\"code\":%d,\"highlighted\":%s,\"captured\":%s}",
              focus->applied, focus->zoom, follow_mode, focus->window_id,
-             (int)focus->fallback_code, (int)focus->activation_code, (int)status);
-    if (status == PRO_TK_NO_ERROR && focus->activation_requested) {
+             (int)focus->fallback_code, (int)focus->activation_code, (int)status,
+             focus->highlighted ? "true" : "false", focus->captured ? "true" : "false");
+    if (status == PRO_TK_NO_ERROR && focus->activation_requested && !focus->highlighted) {
         repaint_window = focus->window_id;
         repaint_model = model;
     }
@@ -378,9 +392,10 @@ static void FollowEdit(ProMdl model, int feature_id)
 {
     ProError status;
     if (!strcmp(follow_mode, "off")) {
-        BridgeFocusResult focus = {"none", 0.0, PRO_VALUE_UNUSED, PRO_TK_NO_ERROR, PRO_TK_NO_ERROR, 0};
+        BridgeFocusResult focus = {"none", 0.0, PRO_VALUE_UNUSED, PRO_TK_NO_ERROR, PRO_TK_NO_ERROR, 0, 0, 0};
         int current;
         ProMatrix zoom;
+        BridgeClearPairFocus();
         status = ProMdlWindowGet(model, &focus.window_id);
         if (status == PRO_TK_NO_ERROR && ProWindowCurrentGet(&current) == PRO_TK_NO_ERROR &&
             current == focus.window_id) {
@@ -509,19 +524,29 @@ static ProError ManagePart(ManagedPart *entry, ProError result, ProMdl model,
     return result == PRO_TK_NO_ERROR ? DisplayTracked(model, name) : result;
 }
 
-static ProError CheckModelOrigin(ProMdl model)
+static ProError CheckModelOrigin(ProMdl model, int allow_subdirectories)
 {
-    ProMdldata source;
-    size_t length;
+    ProMdldata source = {0};
+    const wchar_t *expected = model_path;
+    size_t length, expected_length;
+    wchar_t *separator;
     ProError result = ProMdlDataGet(model, &source);
     if (result != PRO_TK_NO_ERROR) return result;
+    if (source.host[0] || !source.path[0]) return ERR_OUTSIDE_SESSION;
+    for (separator = source.path; *separator; ++separator)
+        if (*separator == L'/') *separator = L'\\';
+    if (source.device[0]) {
+        if (model_path[1] != L':' || _wcsnicmp(source.device, model_path, 1) ||
+            (source.device[1] && (source.device[1] != L':' || source.device[2])))
+            return ERR_OUTSIDE_SESSION;
+        if (source.path[0] == L'\\') expected += 2;
+    }
     length = wcslen(source.path);
-    while (length > 3 && (source.path[length - 1] == L'\\' || source.path[length - 1] == L'/'))
-        source.path[--length] = L'\0';
-    if (!_wcsicmp(source.path, model_path)) return PRO_TK_NO_ERROR;
-    if (wcslen(source.path) > wcslen(model_path) &&
-        !_wcsnicmp(source.path, model_path, wcslen(model_path)) &&
-        (source.path[wcslen(model_path)] == L'\\' || source.path[wcslen(model_path)] == L'/'))
+    while (length && source.path[length - 1] == L'\\') source.path[--length] = L'\0';
+    if (!_wcsicmp(source.path, expected)) return PRO_TK_NO_ERROR;
+    expected_length = wcslen(expected);
+    if (allow_subdirectories && length > expected_length && source.path[expected_length] == L'\\' &&
+        !_wcsnicmp(source.path, expected, expected_length) && !wcsstr(source.path, L"\\.."))
         return PRO_TK_NO_ERROR;
     return ERR_OUTSIDE_SESSION;
 }
@@ -540,13 +565,13 @@ static ProError LoadComponentModel(ProName name, ProMdl *model)
     }
     result = ProMdlInit(name, PRO_MDL_PART, model);
     if (result == PRO_TK_NO_ERROR) {
-        result = CheckModelOrigin(*model);
+        result = CheckModelOrigin(*model, 1);
         if (result != PRO_TK_NO_ERROR) return result;
         return ConfirmMetric(*model);
     }
     result = ProMdlInit(name, PRO_MDL_ASSEMBLY, model);
     if (result == PRO_TK_NO_ERROR) {
-        result = CheckModelOrigin(*model);
+        result = CheckModelOrigin(*model, 1);
         if (result != PRO_TK_NO_ERROR) return result;
         return ConfirmMetric(*model);
     }
@@ -659,6 +684,35 @@ static ProError NewAssembly(ProName name)
     return ManagePart(entry, result, new_assembly, name, PRO_MDL_ASSEMBLY);
 }
 
+static ProError CopyPart(ProMdl model, ProName destination)
+{
+    ProMdl copy = NULL, existing;
+    ProPath prior, path;
+    ProError status;
+    ManagedPart *entry;
+    BridgeSetStage("check_independent_copy_name");
+    if (FindSavedPart(destination, path) || ProMdlInit(destination, PRO_MDL_PART, &existing) == PRO_TK_NO_ERROR)
+        return PRO_TK_E_FOUND;
+    status = ProDirectoryCurrentGet(prior);
+    if (status != PRO_TK_NO_ERROR) return status;
+    entry = (ManagedPart *)malloc(sizeof(*entry));
+    if (!entry) return PRO_TK_OUT_OF_MEMORY;
+    BridgeSetStage("copy_current_part_with_native_features");
+    status = ProDirectoryChange(model_path);
+    if (status == PRO_TK_NO_ERROR) {
+        status = ProMdlCopy(model, destination, &copy);
+        if (ProDirectoryChange(prior) != PRO_TK_NO_ERROR) {
+            BridgeSetStage("restore_directory_after_part_copy");
+            status = PRO_TK_BAD_CONTEXT;
+        }
+    }
+    if (status == PRO_TK_NO_ERROR) {
+        ReplyAdd(",\"copy\":");
+        ReplyWideString(destination);
+    }
+    return ManagePart(entry, status, copy, destination, PRO_MDL_PART);
+}
+
 static ProError CheckCleanPart(ProMdl model)
 {
     ProBoolean modified;
@@ -733,7 +787,6 @@ static ProError BeginReload(ProName name, ProMdlType type, ProMdl model)
 static ProError OpenModel(ProName name, ProMdlType type, int reload)
 {
     ProPath path;
-    ProMdldata source;
     ProMdl model = NULL;
     ProError result;
     ManagedPart *entry;
@@ -743,14 +796,9 @@ static ProError OpenModel(ProName name, ProMdlType type, int reload)
     if (ProMdlInit(name, type, &model) == PRO_TK_NO_ERROR) {
         int managed = IsManagedPart(model, name);
         if ((model != tracked_model || _wcsicmp(name, tracked_name)) && !managed) {
-            size_t length;
             BridgeSetStage("check_loaded_part_origin");
-            result = ProMdlDataGet(model, &source);
+            result = CheckModelOrigin(model, 0);
             if (result != PRO_TK_NO_ERROR) return result;
-            length = wcslen(source.path);
-            while (length > 3 && (source.path[length - 1] == L'\\' || source.path[length - 1] == L'/'))
-                source.path[--length] = L'\0';
-            if (_wcsicmp(source.path, model_path)) return ERR_OUTSIDE_SESSION;
         }
         if (reload) return BeginReload(name, type, model);
         if (managed) return DisplayTracked(model, name);
@@ -834,11 +882,15 @@ static const char *FeatureType(ProFeature *feature, int type)
 {
     if (type == PRO_FEAT_COMPONENT) return "component";
     if (type == PRO_FEAT_CURVE) return "sketch";
+    if (type == PRO_FEAT_SRF_MDL && FeatureInteger(feature, PRO_E_SRF_TRANS_TYPE) == PRO_SURF_TRANS_TYPE_MIRROR)
+        return "mirror";
+    if (type == PRO_FEAT_THICKEN) return "thicken";
     if (type == PRO_FEAT_PROTRUSION || type == PRO_FEAT_FIRST_FEAT || type == PRO_FEAT_DATUM_SURF) {
         int form;
         if (type == PRO_FEAT_DATUM_SURF &&
             FeatureInteger(feature, PRO_E_IS_UNATTACHED_WALL) == PRO_B_TRUE) return "sheet_metal_wall";
         form = FeatureInteger(feature, PRO_E_FEATURE_FORM);
+        if (form == PRO_USE_SURFS && FeatureInteger(feature, PRO_E_FEAT_FORM_ALWAYS_THIN) == PRO_THIN) return "thicken";
         if (form == PRO_REVOLVE) return type == PRO_FEAT_DATUM_SURF ? "revolved_surface" : "revolve";
         if (form == PRO_SWEEP) return type == PRO_FEAT_DATUM_SURF ? "swept_surface" : "sweep";
         if (type != PRO_FEAT_DATUM_SURF) return "extrusion";
@@ -905,7 +957,7 @@ static void ReplyFeaturePattern(ProFeature *feature)
              role == PRO_PATTERN_HEADER ? "header" : role == PRO_PATTERN_LEADER ? "seed" : "member",
              header.id, seed.id);
     if (role == PRO_PATTERN_HEADER &&
-        BridgeCircularPatternGetCount((ProSolid)feature->owner, seed.id, &count, &pattern_id) == PRO_TK_NO_ERROR &&
+        BridgeHolePatternGetCount((ProSolid)feature->owner, seed.id, &count, &pattern_id) == PRO_TK_NO_ERROR &&
         pattern_id == header.id) ReplyAdd(",\"pattern_count\":%d", count);
 }
 
@@ -939,7 +991,7 @@ static ProError ListFeature(ProFeature *feature, ProError status, ProAppData dat
     return status == ERR_OUTPUT_LIMIT || response_full ? ERR_OUTPUT_LIMIT : PRO_TK_NO_ERROR;
 }
 
-static ProError InspectPart(ProMdl model)
+static ProError InspectPart(ProMdl model, int include_mass)
 {
     int count = 0;
     ProError result;
@@ -956,17 +1008,22 @@ static ProError InspectPart(ProMdl model)
             ProDimensionValueGet(&thickness, &value) == PRO_TK_NO_ERROR && _finite(value)) ReplyAdd("%.17g", value);
         else ReplyAdd("null");
     } else ReplyAdd(",\"part_type\":\"solid\"");
-    if (ProMdlModificationVerify(model, &modified) == PRO_TK_NO_ERROR)
-        ReplyAdd(",\"modified\":%s", modified ? "true" : "false");
     ReplyAdd(",\"features\":[");
     result = ProSolidFeatVisit((ProSolid)model, ListFeature, NULL, &count);
     if (result != PRO_TK_NO_ERROR && result != PRO_TK_E_NOT_FOUND) return result;
     ReplyAdd("]");
-    result = ProSolidMassPropertyGet((ProSolid)model, NULL, &mass);
-    if (result == PRO_TK_NO_ERROR && _finite(mass.volume)) {
-        ReplyAdd(",\"volume_mm3\":%.17g,\"centroid_mm\":", mass.volume);
-        ReplyVector(mass.center_of_gravity);
-    } else ReplyAdd(",\"volume_mm3\":null,\"centroid_mm\":null");
+    if (include_mass < 0) {
+        result = ProSolidMassPropertyGet((ProSolid)model, NULL, &mass);
+        if (result == PRO_TK_NO_ERROR && _finite(mass.volume)) {
+            ReplyAdd(",\"volume_mm3\":%.17g,\"centroid_mm\":", mass.volume);
+            ReplyVector(mass.center_of_gravity);
+        } else ReplyAdd(",\"volume_mm3\":null,\"centroid_mm\":null");
+    } else if (include_mass) {
+        result = BridgeReadMass((ProSolid)model, identity_frame);
+        if (result != PRO_TK_NO_ERROR) ReplyAdd(",\"mass_error\":%d", (int)result);
+    }
+    if (ProMdlModificationVerify(model, &modified) == PRO_TK_NO_ERROR)
+        ReplyAdd(",\"modified\":%s", modified ? "true" : "false");
     ReplyAdd(",\"bounds_mm\":");
     if (ProSolidOutlineGet((ProSolid)model, bounds) == PRO_TK_NO_ERROR) {
         ReplyAdd("{\"min\":");
@@ -1381,34 +1438,34 @@ static ProError FindDimension(ProDimension *dimension, ProError status, ProAppDa
     return PRO_TK_NO_ERROR;
 }
 
-static ProError Regenerate(ProSolid solid)
-{
-    ProSolidRegenerationStatus status;
-    ProError result;
-    result = ProSolidRegenerate(solid, PRO_REGEN_NO_RESOLVE_MODE | PRO_REGEN_UNDO_IF_FAIL);
-    if (result != PRO_TK_NO_ERROR) return result;
-    result = ProSolidRegenerationstatusGet(solid, &status);
-    if (result != PRO_TK_NO_ERROR) return result;
-    if (status == PRO_SOLID_FAILED_REGENERATION || status == PRO_SOLID_CONNECT_FAILED) return PRO_TK_GENERAL_ERROR;
-    return PRO_TK_NO_ERROR;
-}
+typedef struct DimensionChange {
+    int feature_id;
+    ProDimension dimension;
+    enum DimensionUnit unit;
+    double previous, desired, actual;
+} DimensionChange;
 
-static ProError ChangeDimension(ProSolid solid, int feature_id, const char *selector,
-                                enum DimensionUnit unit, double value)
+static ProError ResolveChange(ProSolid solid, DimensionChange *change, const char *selector)
 {
     ProFeature feature;
     struct DimensionLookup lookup = {0};
     ProName symbol;
     ProBoolean driving;
     ProError result;
-    double previous, actual = 0.0;
+    ProFeatStatus state;
+    ProBoolean readonly;
     if (!ParseInteger(selector, 0, &lookup.id)) {
         if (!ParseDimensionSymbol(selector, symbol)) return PRO_TK_BAD_INPUTS;
         lookup.symbol = symbol;
     }
     BridgeSetStage("find_driving_dimension_on_feature");
-    result = ProFeatureInit(solid, feature_id, &feature);
+    result = ProFeatureInit(solid, change->feature_id, &feature);
     if (result != PRO_TK_NO_ERROR) return result;
+    result = ProFeatureStatusGet(&feature, &state);
+    if (result != PRO_TK_NO_ERROR) return result;
+    result = ProFeatureIsReadonly(&feature, &readonly);
+    if (result != PRO_TK_NO_ERROR) return result;
+    if (readonly || state != PRO_FEAT_ACTIVE) return PRO_TK_BAD_CONTEXT;
     result = ProFeatureDimensionVisit(&feature, FindDimension, NULL, &lookup);
     if (result != PRO_TK_NO_ERROR) return result;
     if (!lookup.matches) return PRO_TK_E_NOT_FOUND;
@@ -1416,37 +1473,220 @@ static ProError ChangeDimension(ProSolid solid, int feature_id, const char *sele
         BridgeSetStage("dimension_symbol_matches_more_than_one_dimension_use_id");
         return ERR_AMBIGUOUS_DIMENSION;
     }
-    if (NativeDimensionUnit(&lookup.dimension) != unit) {
+    if (NativeDimensionUnit(&lookup.dimension) != change->unit) {
         BridgeSetStage("match_dimension_unit_mm_or_deg");
         return ERR_DIMENSION_UNIT;
     }
     result = ProDimensionIsDriving(&lookup.dimension, &driving);
     if (result != PRO_TK_NO_ERROR) return result;
     if (!driving) return PRO_TK_BAD_INPUTS;
-    result = ProDimensionValueGet(&lookup.dimension, &previous);
+    change->dimension = lookup.dimension;
+    result = ProDimensionValueGet(&change->dimension, &change->previous);
     if (result != PRO_TK_NO_ERROR) return result;
-    BridgeSetStage("set_native_dimension");
-    result = ProDimensionValueSet(&lookup.dimension, value);
-    if (result != PRO_TK_NO_ERROR) return result;
-    BridgeSetStage("regenerate_after_dimension_edit");
-    result = Regenerate(solid);
-    if (result == PRO_TK_NO_ERROR) {
-        BridgeSetStage("verify_regenerated_dimension_value");
-        result = ProDimensionValueGet(&lookup.dimension, &actual);
-        if (result == PRO_TK_NO_ERROR && (!_finite(actual) || fabs(actual - value) > 1e-8 * (1.0 + value)))
-            result = PRO_TK_NO_CHANGE;
+    return _finite(change->previous) ? PRO_TK_NO_ERROR : PRO_TK_NOT_VALID;
+}
+
+static int SameValue(double actual, double expected)
+{
+    return _finite(actual) && fabs(actual - expected) <= 1e-8 * (1.0 + fabs(expected));
+}
+
+static ProError RectangleRatio(ProSolid solid, int id, double ratio, int preview)
+{
+    ProFeature sketch;
+    ProRelset relations;
+    ProWstring *lines = NULL, *next = NULL;
+    ProLine horizontal, vertical, prefix, rule;
+    ProName width_name, height_name;
+    DimensionChange width = {0}, height = {0};
+    char width_key[PRO_NAME_SIZE], height_key[PRO_NAME_SIZE];
+    wchar_t *end;
+    ProError status;
+    double expected, actual = 0.0, previous_ratio = 0.0;
+    int count;
+    width.feature_id = height.feature_id = id;
+    width.unit = height.unit = DIM_UNIT_MM;
+    sprintf_s(width_key, sizeof(width_key), "RECT_WIDTH_%d", id);
+    sprintf_s(height_key, sizeof(height_key), "RECT_HEIGHT_%d", id);
+    status = ResolveChange(solid, &width, width_key);
+    if (status != PRO_TK_NO_ERROR) return status;
+    status = ResolveChange(solid, &height, height_key);
+    if (status != PRO_TK_NO_ERROR) return status;
+    BridgeSetStage("require_original_centered_rectangle_relations");
+    if (ProDimensionSymbolGet(&width.dimension, width_name) != PRO_TK_NO_ERROR ||
+        ProDimensionSymbolGet(&height.dimension, height_name) != PRO_TK_NO_ERROR ||
+        ProFeatureInit(solid, id, &sketch) != PRO_TK_NO_ERROR ||
+        ProModelitemToRelset(&sketch, &relations) != PRO_TK_NO_ERROR) return PRO_TK_BAD_CONTEXT;
+    swprintf_s(horizontal, _countof(horizontal), L"RECT_X_OFFSET_%d = %ls / 2.0", id, width_name);
+    swprintf_s(vertical, _countof(vertical), L"RECT_Y_OFFSET_%d = %ls / 2.0", id, height_name);
+    swprintf_s(prefix, _countof(prefix), L"%ls = %ls * ", height_name, width_name);
+    status = ProArrayAlloc(0, sizeof(*lines), 1, (ProArray *)&lines);
+    if (status != PRO_TK_NO_ERROR) return status;
+    status = ProRelsetRelationsGet(&relations, &lines);
+    if (status != PRO_TK_NO_ERROR) goto done;
+    status = PRO_TK_BAD_CONTEXT;
+    if (ProArraySizeGet((ProArray)lines, &count) != PRO_TK_NO_ERROR || (count != 2 && count != 3) ||
+        _wcsicmp(lines[count - 2], horizontal) || _wcsicmp(lines[count - 1], vertical)) goto done;
+    if (count == 3) {
+        if (_wcsnicmp(lines[0], prefix, wcslen(prefix))) goto done;
+        previous_ratio = _wcstod_l(lines[0] + wcslen(prefix), &end, wire_locale);
+        if (*end || !_finite(previous_ratio) || previous_ratio <= 0.0) goto done;
     }
-    if (result != PRO_TK_NO_ERROR) {
-        if (ProDimensionValueSet(&lookup.dimension, previous) != PRO_TK_NO_ERROR ||
-            Regenerate(solid) != PRO_TK_NO_ERROR) {
+    expected = ratio > 0 ? width.previous * ratio : height.previous;
+    BridgeSetStage("validate_rectangle_height_from_ratio");
+    if (!_finite(expected) || expected <= 0.0 || expected > 100000.0) goto done;
+    ReplyAdd(",\"feature_id\":%d,\"previous_ratio\":%.17g,\"height_per_width\":%.17g,\"height_mm\":%.17g,\"preview\":%s",
+             id, previous_ratio, ratio, expected, preview ? "true" : "false");
+    status = PRO_TK_NO_ERROR;
+    if (preview || ratio == previous_ratio) goto done;
+    status = ProArrayAlloc(ratio ? 3 : 2, sizeof(*next), 1, (ProArray *)&next);
+    if (status != PRO_TK_NO_ERROR) goto done;
+    _swprintf_s_l(rule, _countof(rule), L"%ls%.15g", wire_locale, prefix, ratio);
+    if (ratio) next[0] = rule;
+    next[ratio ? 1 : 0] = horizontal;
+    next[ratio ? 2 : 1] = vertical;
+    BridgeSetStage("regenerate_rectangle_aspect_relation");
+    status = ProRelsetRelationsSet(&relations, next, ratio ? 3 : 2);
+    if (status == PRO_TK_NO_ERROR) status = ProRelsetRegenerate(&relations);
+    if (status == PRO_TK_NO_ERROR) status = BridgeRegenVerified(solid);
+    if (status == PRO_TK_NO_ERROR) status = ProDimensionValueGet(&height.dimension, &actual);
+    if (status == PRO_TK_NO_ERROR && !SameValue(expected, actual)) status = PRO_TK_NO_CHANGE;
+    if (status != PRO_TK_NO_ERROR) {
+        if (ProRelsetRelationsSet(&relations, lines, count) != PRO_TK_NO_ERROR ||
+            ProRelsetRegenerate(&relations) != PRO_TK_NO_ERROR ||
+            (!previous_ratio && ProDimensionValueSet(&height.dimension, height.previous) != PRO_TK_NO_ERROR) ||
+            BridgeRegenVerified(solid) != PRO_TK_NO_ERROR ||
+            ProDimensionValueGet(&height.dimension, &actual) != PRO_TK_NO_ERROR || !SameValue(actual, height.previous)) {
+            BridgeSetStage("rectangle_ratio_rollback_failed");
+            status = ERR_DIMENSION_RECOVERY;
+        }
+    } else FollowEdit((ProMdl)solid, id);
+done:
+    if (lines) ProWstringproarrayFree(lines);
+    if (next) ProArrayFree((ProArray *)&next);
+    return status;
+}
+
+static ProError VerifyChanges(DimensionChange *changes, int number, int restore)
+{
+    int index;
+    for (index = 0; index < number; ++index) {
+        DimensionChange *change = &changes[index];
+        ProError status = ProDimensionValueGet(&change->dimension, &change->actual);
+        if (status != PRO_TK_NO_ERROR) return status;
+        if (!SameValue(change->actual, restore ? change->previous : change->desired)) return PRO_TK_NO_CHANGE;
+    }
+    return PRO_TK_NO_ERROR;
+}
+
+static ProError ApplyChanges(ProSolid solid, DimensionChange *changes, int number)
+{
+    int index;
+    ProError status = PRO_TK_NO_ERROR;
+    BridgeSetStage("set_native_dimension");
+    for (index = 0; index < number; ++index) {
+        status = ProDimensionValueSet(&changes[index].dimension, changes[index].desired);
+        if (status != PRO_TK_NO_ERROR) break;
+    }
+    if (status == PRO_TK_NO_ERROR) {
+        BridgeSetStage("regenerate_after_dimension_edit");
+        status = BridgeRegenVerified(solid);
+    }
+    if (status == PRO_TK_NO_ERROR) {
+        BridgeSetStage("verify_regenerated_dimension_value");
+        status = VerifyChanges(changes, number, 0);
+    }
+    if (status != PRO_TK_NO_ERROR && index > 0) {
+        while (index > 0) {
+            DimensionChange *change = &changes[--index];
+            ProDimensionValueSet(&change->dimension, change->previous);
+        }
+        if (BridgeRegenVerified(solid) != PRO_TK_NO_ERROR || VerifyChanges(changes, number, 1) != PRO_TK_NO_ERROR) {
             BridgeSetStage("dimension_edit_rollback_failed");
             return ERR_DIMENSION_RECOVERY;
         }
-        return result;
     }
-    ReplyAdd(",\"feature_id\":%d,\"dimension_id\":%d,\"previous_value\":%.17g,\"value\":%.17g,\"unit\":\"%s\"",
-             feature_id, lookup.dimension.id, previous, actual, unit == DIM_UNIT_MM ? "mm" : "deg");
-    FollowEdit((ProMdl)solid, feature_id);
+    return status;
+}
+
+static ProError CheckRingDiameters(ProSolid solid, DimensionChange *changes, int number)
+{
+    int index, other;
+    for (index = 0; index < number; ++index) {
+        DimensionChange *current = &changes[index], paired = {0};
+        ProName symbol, inner, outer;
+        char key[PRO_NAME_SIZE];
+        ProError status;
+        int is_inner;
+        double value;
+        if (ProDimensionSymbolGet(&current->dimension, symbol) != PRO_TK_NO_ERROR) continue;
+        swprintf_s(inner, _countof(inner), L"INNER_DIAMETER_%d", current->feature_id);
+        swprintf_s(outer, _countof(outer), L"OUTER_DIAMETER_%d", current->feature_id);
+        is_inner = !_wcsicmp(symbol, inner);
+        if (!is_inner && _wcsicmp(symbol, outer)) continue;
+        paired.feature_id = current->feature_id;
+        paired.unit = DIM_UNIT_MM;
+        sprintf_s(key, sizeof(key), "%s_DIAMETER_%d", is_inner ? "OUTER" : "INNER", current->feature_id);
+        status = ResolveChange(solid, &paired, key);
+        if (status != PRO_TK_NO_ERROR) return status;
+        value = paired.previous;
+        for (other = 0; other < number; ++other)
+            if (changes[other].dimension.id == paired.dimension.id) value = changes[other].desired;
+        if (is_inner ? current->desired >= value : current->desired <= value) {
+            BridgeSetStage("ring_inner_diameter_must_be_less_than_outer");
+            return PRO_TK_BAD_INPUTS;
+        }
+    }
+    return PRO_TK_NO_ERROR;
+}
+
+static ProError ChangeDimensions(ProSolid solid, char **fields, size_t count, int batch)
+{
+    DimensionChange changes[24] = {0};
+    int index, previous, preview = 0, number;
+    ProError status;
+    if (batch) {
+        if (!count || !ParseInteger(*fields, 0, &preview) || preview > 1) return PRO_TK_BAD_INPUTS;
+        ++fields;
+        --count;
+        if (count % 5) return PRO_TK_BAD_INPUTS;
+    } else if (count != 4) return PRO_TK_BAD_INPUTS;
+    number = batch ? (int)(count / 5) : 1;
+    if (!number || number > 24) return PRO_TK_BAD_INPUTS;
+    for (index = 0; index < number; ++index, fields += batch ? 5 : 4) {
+        DimensionChange *change = &changes[index];
+        if (!ParseInteger(fields[0], 1, &change->feature_id) || !ParseLength(fields[3], 0, &change->desired))
+            return PRO_TK_BAD_INPUTS;
+        if (!strcmp(fields[2], "mm")) change->unit = DIM_UNIT_MM;
+        else if (!strcmp(fields[2], "deg") && change->desired <= 360.0) change->unit = DIM_UNIT_DEG;
+        else return PRO_TK_BAD_INPUTS;
+        status = ResolveChange(solid, change, fields[1]);
+        if (status != PRO_TK_NO_ERROR) return status;
+        BridgeSetStage("duplicate_dimension_in_batch");
+        for (previous = 0; previous < index; ++previous)
+            if (changes[previous].dimension.id == change->dimension.id) return PRO_TK_BAD_INPUTS;
+        if (batch && strcmp(fields[4], "-")) {
+            double expected;
+            BridgeSetStage("expected_dimension_value_has_changed");
+            if (!ParseLength(fields[4], 1, &expected) || !SameValue(change->previous, expected)) return PRO_TK_BAD_CONTEXT;
+        }
+    }
+    status = CheckRingDiameters(solid, changes, number);
+    if (status != PRO_TK_NO_ERROR) return status;
+    if (!preview) {
+        status = ApplyChanges(solid, changes, number);
+        if (status != PRO_TK_NO_ERROR) return status;
+    }
+    if (batch) ReplyAdd(",\"preview\":%s,\"changes\":[", preview ? "true" : "false");
+    for (index = 0; index < number; ++index) {
+        DimensionChange *change = &changes[index];
+        ReplyAdd("%s\"feature_id\":%d,\"dimension_id\":%d,\"previous_value\":%.17g,\"value\":%.17g,\"unit\":\"%s\"",
+                 batch ? (index ? ",{":"{") : ",", change->feature_id, change->dimension.id, change->previous,
+                 preview ? change->desired : change->actual, change->unit == DIM_UNIT_MM ? "mm" : "deg");
+        if (batch) ReplyAdd("}");
+    }
+    if (batch) ReplyAdd("]");
+    if (!preview) FollowEdit((ProMdl)solid, changes[number - 1].feature_id);
     return PRO_TK_NO_ERROR;
 }
 
@@ -1637,7 +1877,7 @@ static ProError InspectAssemblyBom(ProAssembly assembly)
     return PRO_TK_NO_ERROR;
 }
 
-static void ReplyInterferenceComponent(const BridgeComponentPath *path, const wchar_t *name)
+void ReplyInterferenceComponent(const BridgeComponentPath *path, const wchar_t *name)
 {
     ReplyAdd("{\"path\":");
     ReplyComponentPath(path);
@@ -1722,11 +1962,9 @@ static ProError InspectAssemblyExplodedViews(ProAssembly assembly)
 static ProError ResolveComponent(ProName name, ProMdl *model)
 {
     ProPath path;
-    ProMdldata source;
     ProMdl candidate = NULL;
     ProMdlType type;
     ProError result;
-    size_t length;
     ManagedPart *managed;
 
     for (managed = managed_parts; managed != NULL; managed = managed->next) {
@@ -1741,12 +1979,7 @@ static ProError ResolveComponent(ProName name, ProMdl *model)
         result = ProMdlTypeGet(candidate, &type);
         if (result != PRO_TK_NO_ERROR) return result;
         if (type != PRO_MDL_PART && type != PRO_MDL_ASSEMBLY) return PRO_TK_BAD_CONTEXT;
-        result = ProMdlDataGet(candidate, &source);
-        if (result != PRO_TK_NO_ERROR) return result;
-        length = wcslen(source.path);
-        while (length > 3 && (source.path[length - 1] == L'\\' || source.path[length - 1] == L'/'))
-            source.path[--length] = L'\0';
-        result = CheckModelOrigin(candidate);
+        result = CheckModelOrigin(candidate, 1);
         if (result != PRO_TK_NO_ERROR) return result;
         *model = candidate;
         return ConfirmMetric(candidate);
@@ -1882,8 +2115,6 @@ static ProError InspectAssemblyGeometry(ProAssembly assembly, char **fields, siz
     return InspectGeometry((ProSolid)model, surface_id, include_edges, include_references, include_quilts);
 }
 
-static const ProMatrix identity_frame = {{1, 0, 0, 0}, {0, 1, 0, 0}, {0, 0, 1, 0}, {0, 0, 0, 1}};
-
 static int RigidTransform(const ProMatrix matrix)
 {
     int row, column, axis;
@@ -1905,7 +2136,7 @@ static int RigidTransform(const ProMatrix matrix)
     return fabs(determinant - 1.0) <= 1e-6;
 }
 
-static ProError ComponentFrame(ProAssembly root, const BridgeComponentPath *path, ProMdl *model, ProMatrix frame)
+ProError BridgeComponentFrame(ProAssembly root, const BridgeComponentPath *path, ProMdl *model, ProMatrix frame)
 {
     ProAsmcomppath native_path;
     ProError status;
@@ -1945,7 +2176,7 @@ static ProError InspectInstance(ProAssembly root, const char *command, const cha
     ProError result;
     int bounds = !strcmp(command, "component_bounds");
     if (!ParseComponentPath(path_text, &path) || (!path.length && !bounds)) return PRO_TK_BAD_INPUTS;
-    result = ComponentFrame(root, &path, &model, frame);
+    result = BridgeComponentFrame(root, &path, &model, frame);
     if (result != PRO_TK_NO_ERROR) return result;
     ReplyInstance(&path, model);
     ReplyAdd(",\"position\":");
@@ -2050,7 +2281,7 @@ static void ReplyOccurrence(ProAssembly root, const BridgeBomOccurrence *item, c
         ReplyAdd("null}");
         return;
     }
-    status = ComponentFrame(root, &item->path, &model, frame);
+    status = BridgeComponentFrame(root, &item->path, &model, frame);
     if (status != PRO_TK_NO_ERROR) {
         ReplyAdd("null,\"spatial_error\":%d}", (int)status);
         return;
@@ -2064,6 +2295,7 @@ static void ReplyOccurrence(ProAssembly root, const BridgeBomOccurrence *item, c
         status = BridgeReadMass((ProSolid)model, frame);
         if (status != PRO_TK_NO_ERROR) ReplyAdd(",\"mass_error\":%d", (int)status);
     }
+    ReplyVersionStamp(model);
     ReplyAdd("}");
 }
 
@@ -2205,6 +2437,94 @@ static void ReplyActiveModel(int desktop)
         ReplyAdd(",\"active_modified\":%s", modified ? "true" : "false");
 }
 
+static int ClearanceRead(const char *command)
+{
+    return !strcmp(command, "minimum_distance") || !strcmp(command, "assembly_clearance") ||
+           !strcmp(command, "keepout_check");
+}
+
+static int ParseExclusions(char *text, BridgeClearanceQuery *query)
+{
+    char *end, *separator;
+    if (!strcmp(text, "-")) return 1;
+    do {
+        BridgePathPair *pair;
+        if (query->excluded_count >= BRIDGE_MAX_EXCLUSIONS) return 0;
+        pair = &query->excluded[query->excluded_count++];
+        end = strchr(text, ';');
+        if (end) *end++ = '\0';
+        separator = strchr(text, ',');
+        if (!separator) return 0;
+        *separator++ = '\0';
+        if (!ParseComponentPath(text, &pair->first) || !pair->first.length ||
+            !ParseComponentPath(separator, &pair->second) || !pair->second.length) return 0;
+        text = end;
+    } while (text);
+    return 1;
+}
+
+static ProError ScreenshotPath(const char *token, ProPath path)
+{
+    ProPath directory;
+    DWORD attributes;
+    int index;
+    BridgeSetStage("prepare_session_screenshot");
+    if (strlen(token) != 24) return PRO_TK_BAD_INPUTS;
+    for (index = 0; index < 24; ++index) if (HexDigit(token[index]) < 0) return PRO_TK_BAD_INPUTS;
+    if (!JoinPath(directory, session_path, L"reports") ||
+        _snwprintf_s(path, PRO_PATH_SIZE, _TRUNCATE, L"%ls\\gap_%hs.jpg", directory, token) < 0)
+        return PRO_TK_BAD_INPUTS;
+    if (!CreateDirectoryW(directory, NULL) && GetLastError() != ERROR_ALREADY_EXISTS) return PRO_TK_GENERAL_ERROR;
+    attributes = GetFileAttributesW(directory);
+    if (attributes == INVALID_FILE_ATTRIBUTES || !(attributes & FILE_ATTRIBUTE_DIRECTORY) ||
+        (attributes & FILE_ATTRIBUTE_REPARSE_POINT)) return PRO_TK_BAD_CONTEXT;
+    return PRO_TK_NO_ERROR;
+}
+
+static ProError ExecuteClearance(ProAssembly assembly, char **fields, size_t count, int allow_view)
+{
+    BridgeClearanceQuery query = {0};
+    BridgeClearanceTarget target = {0};
+    ProPath image;
+    ProError status;
+    int focus = !strcmp(fields[0], "focus_pair"), nearest, capture;
+    BridgeSetStage("validate_clearance_arguments");
+    if (count != 8 || !ParseComponentPath(fields[2], &query.scope.first) ||
+        !ParseComponentPath(fields[3], &query.scope.second) || !ParseLength(fields[4], 1, &query.threshold) ||
+        query.threshold < 0 || !ParseExclusions(fields[5], &query)) return PRO_TK_BAD_INPUTS;
+    query.single = focus || !strcmp(fields[0], "minimum_distance");
+    query.keepout = !strcmp(fields[0], "keepout_check");
+    if ((query.single && (!query.scope.first.length || !query.scope.second.length || query.excluded_count ||
+            (query.scope.first.length == query.scope.second.length && !memcmp(query.scope.first.ids,
+             query.scope.second.ids, (size_t)query.scope.first.length * sizeof(int))))) ||
+        (query.keepout && !query.scope.first.length)) return PRO_TK_BAD_INPUTS;
+    nearest = !strcmp(fields[6], "nearest");
+    capture = strcmp(fields[7], "-") != 0;
+    if ((!allow_view && (focus || capture || strcmp(fields[6], "none"))) ||
+        (allow_view && !nearest && strcmp(fields[6], "pair"))) return PRO_TK_BAD_INPUTS;
+    status = BridgeClearanceScan(assembly, &query, &target);
+    if (status != PRO_TK_NO_ERROR || !allow_view) return status;
+    if (!target.paths.first.length) {
+        ReplyAdd(",\"screenshot_error\":\"No successfully measured pair to display.\"");
+        return PRO_TK_NO_ERROR;
+    }
+    if (capture) status = ScreenshotPath(fields[7], image);
+    if (status == PRO_TK_NO_ERROR) {
+        status = BridgeFocusPair(assembly, &target.paths.first, &target.paths.second,
+                                 nearest && target.measurement.points_valid ? target.measurement.points : NULL,
+                                 capture ? image : NULL);
+        ReplyFocus((ProMdl)assembly, status, BridgeLastFocus());
+    }
+    if (status != PRO_TK_NO_ERROR) {
+        if (focus) return status;
+        ReplyAdd(",\"screenshot_error\":\"%s (%d)\"", current_stage, (int)status);
+    } else if (capture) {
+        ReplyAdd(",\"screenshot_path\":");
+        ReplyWideString(image);
+    }
+    return PRO_TK_NO_ERROR;
+}
+
 static ProMdlType ReadModelType(const char *command)
 {
     static const char *assembly_commands[] = {
@@ -2213,11 +2533,57 @@ static ProMdlType ReadModelType(const char *command)
         "component_coordinates", "component_bounds", "component_mass_properties", "assembly_mass_properties"
     };
     size_t index;
-    if (!strcmp(command, "inspect") || !strcmp(command, "geometry") || !strcmp(command, "part_mass_properties") ||
+    if (ClearanceRead(command)) return PRO_MDL_ASSEMBLY;
+    if (!strcmp(command, "sketch_constraints") || !strcmp(command, "sheet_metal_info") ||
+        !strcmp(command, "inspect") || !strcmp(command, "geometry") || !strcmp(command, "part_mass_properties") ||
         !strcmp(command, "model_parameters")) return PRO_MDL_PART;
     for (index = 0; index < _countof(assembly_commands); ++index)
         if (!strcmp(command, assembly_commands[index])) return PRO_MDL_ASSEMBLY;
     return PRO_MDL_UNUSED;
+}
+
+static void ReplyVersionStamp(ProMdl model)
+{
+    ProWVerstamp stamp = NULL;
+    char *ascii = NULL;
+    wchar_t text[512];
+    if (ProMdlVerstampGet(model, &stamp) == PRO_TK_NO_ERROR && stamp &&
+        ProVerstampStringGet(stamp, &ascii) == PRO_TK_NO_ERROR && ascii &&
+        MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, ascii, -1, text, _countof(text))) {
+        ReplyAdd(",\"version_stamp\":");
+        ReplyWideString(text);
+    }
+    if (ascii) ProVerstampStringFree(&ascii);
+    if (stamp) ProVerstampFree(&stamp);
+}
+
+static ProError ExecuteDelivery(ProName name, char **fields, size_t count)
+{
+    ProMdl model;
+    ProMdlType type;
+    ProPath root, directory;
+    ProError status;
+    DWORD attributes;
+    int index;
+    BridgeSetStage("validate_delivery_request");
+    if (count != 5 || strlen(fields[4]) != 24 || strspn(fields[4], "0123456789abcdef") != 24)
+        return PRO_TK_BAD_INPUTS;
+    if (!strcmp(fields[2], "part")) type = PRO_MDL_PART;
+    else if (!strcmp(fields[2], "assembly")) type = PRO_MDL_ASSEMBLY;
+    else return PRO_TK_BAD_INPUTS;
+    status = TrackedModel(name, type, &model);
+    if (status != PRO_TK_NO_ERROR) return status;
+    BridgeSetStage("require_session_release_directory");
+    if (!JoinPath(root, session_path, L"releases") ||
+        _snwprintf_s(directory, PRO_PATH_SIZE, _TRUNCATE, L"%ls\\%hs", root, fields[4]) < 0)
+        return PRO_TK_BAD_INPUTS;
+    for (index = 0; index < 2; ++index) {
+        attributes = GetFileAttributesW(index ? directory : root);
+        if (attributes == INVALID_FILE_ATTRIBUTES || !(attributes & FILE_ATTRIBUTE_DIRECTORY) ||
+            (attributes & FILE_ATTRIBUTE_REPARSE_POINT)) return PRO_TK_BAD_CONTEXT;
+    }
+    ReplyVersionStamp(model);
+    return BridgeDeliver(model, fields[3], directory);
 }
 
 static ProError ExecuteRead(char **fields, size_t count)
@@ -2243,6 +2609,7 @@ static ProError ExecuteRead(char **fields, size_t count)
     result = ProMdlInit(name, type, &model);
     if (result != PRO_TK_NO_ERROR) return result;
     PartReply(name);
+    if (!strcmp(command, "assembly_inspect") || !strcmp(command, "assembly_bom")) ReplyVersionStamp(model);
     if (parameters) {
         if (path.length) {
             result = BridgeAssemblyResolvePath((ProAssembly)model, &path, &native_path, &model);
@@ -2254,7 +2621,16 @@ static ProError ExecuteRead(char **fields, size_t count)
     result = ConfirmMetric(model);
     if (result != PRO_TK_NO_ERROR) return result;
     BridgeSetStage("validate_read_arguments");
-    if (!strcmp(command, "inspect") && count == 2) return InspectPart(model);
+    if (!strcmp(command, "inspect") && (count == 2 || count == 3)) {
+        int include_mass = -1;
+        if (count == 3 && !ParseBoolean(fields[2], &include_mass)) return PRO_TK_BAD_INPUTS;
+        result = InspectPart(model, include_mass);
+        if (result == PRO_TK_NO_ERROR) ReplyVersionStamp(model);
+        return result;
+    }
+    if (!strcmp(command, "sheet_metal_info") && count == 2) return BridgeSheetInfo((ProSolid)model);
+    if (!strcmp(command, "sketch_constraints") && count == 3 && ParseInteger(fields[2], 1, &id))
+        return BridgeSketchConstraints((ProSolid)model, id);
     if (!strcmp(command, "geometry") && (count == 5 || count == 6) && ParseBoolean(fields[2], &edges) &&
         ParseBoolean(fields[3], &references) && ParseBoolean(fields[4], &quilts) &&
         (count == 5 || ParseInteger(fields[5], 1, &id)))
@@ -2265,9 +2641,13 @@ static ProError ExecuteRead(char **fields, size_t count)
         return InspectAssemblyConstraints((ProAssembly)model, id);
     if (!strcmp(command, "assembly_bom") && count == 2) return InspectAssemblyBom((ProAssembly)model);
     if (!strcmp(command, "assembly_interference") && count == 2) return InspectAssemblyInterference((ProAssembly)model);
+    if (ClearanceRead(command)) return ExecuteClearance((ProAssembly)model, fields, count, 0);
     if ((!strcmp(command, "assembly_tree") && count == 6) ||
-        (!strcmp(command, "component_search") && count >= 10 && count <= 12))
-        return InspectOccurrencePage((ProAssembly)model, fields + 2, count - 2);
+        (!strcmp(command, "component_search") && count >= 10 && count <= 12)) {
+        result = InspectOccurrencePage((ProAssembly)model, fields + 2, count - 2);
+        if (result == PRO_TK_NO_ERROR) ReplyVersionStamp(model);
+        return result;
+    }
     if (count == 2 && (!strcmp(command, "assembly_mass_properties") || !strcmp(command, "part_mass_properties")))
         return BridgeReadMass((ProSolid)model, identity_frame);
     if (count == 3 && !strncmp(command, "component_", 10) && strcmp(command, "component_search"))
@@ -2331,10 +2711,18 @@ static ProError Execute(char *request)
         ReplyActiveModel(0);
         return PRO_TK_NO_ERROR;
     }
+    if (count == 8 && (!strcmp(fields[0], "focus_pair") || (ClearanceRead(fields[0]) && strcmp(fields[6], "none")))) {
+        if (!ParseName(fields[1], name)) return PRO_TK_BAD_INPUTS;
+        result = TrackedAssembly(name, &model);
+        if (result != PRO_TK_NO_ERROR) return result;
+        PartReply(name);
+        return ExecuteClearance((ProAssembly)model, fields, count, 1);
+    }
     if (count && ReadModelType(fields[0]) != PRO_MDL_UNUSED) return ExecuteRead(fields, count);
     if (count < 2 || !ParseName(fields[1], name)) return PRO_TK_BAD_INPUTS;
     PartReply(name);
     if (!strcmp(fields[0], "view_focus")) return ExecuteFocus(name, fields, count);
+    if (!strcmp(fields[0], "deliver")) return ExecuteDelivery(name, fields, count);
     if (!strcmp(fields[0], "new") && count == 3 &&
         (!strcmp(fields[2], "solid") || !strcmp(fields[2], "sheet_metal")))
         return NewPart(name, !strcmp(fields[2], "sheet_metal"));
@@ -2353,12 +2741,28 @@ static ProError Execute(char *request)
     if (result != PRO_TK_NO_ERROR) return result;
     if (!strcmp(fields[0], "save") && count == 2) return SavePart(model);
     BridgeSetStage("validate_model_arguments");
-    if (!strcmp(fields[0], "dimension") && count == 6 && ParseInteger(fields[2], 1, &reference_id) &&
-        ParseLength(fields[5], 0, &width)) {
-        if (!strcmp(fields[4], "mm")) return ChangeDimension((ProSolid)model, reference_id, fields[3], DIM_UNIT_MM, width);
-        if (!strcmp(fields[4], "deg") && width <= 360.0)
-            return ChangeDimension((ProSolid)model, reference_id, fields[3], DIM_UNIT_DEG, width);
-        return PRO_TK_BAD_INPUTS;
+    if (!strcmp(fields[0], "copy_part") && count == 3) {
+        ProName destination;
+        if (!ParseName(fields[2], destination)) return PRO_TK_BAD_INPUTS;
+        return CopyPart(model, destination);
+    }
+    if (!strcmp(fields[0], "set_sketch_ratio") && count == 5 && ParseInteger(fields[2], 1, &reference_id) &&
+        ParseLength(fields[3], 1, &width) && width >= 0.0 && width <= 1000.0 && ParseBoolean(fields[4], &second_id))
+        return RectangleRatio((ProSolid)model, reference_id, width, second_id);
+    if (!strcmp(fields[0], "flip_extrusion") && count == 4 && ParseInteger(fields[2], 1, &reference_id) &&
+        ParseBoolean(fields[3], &second_id)) {
+        result = BridgeFlipExtrusion((ProSolid)model, reference_id, second_id);
+        if (result == PRO_TK_NO_ERROR && !second_id) FollowEdit(model, reference_id);
+        return result;
+    }
+    if (!strcmp(fields[0], "dimension") || !strcmp(fields[0], "redefine_features"))
+        return ChangeDimensions((ProSolid)model, fields + 2, count - 2, !strcmp(fields[0], "redefine_features"));
+    if (!strcmp(fields[0], "feature_state") && count == 5 && ParseInteger(fields[2], 1, &reference_id) &&
+        (!strcmp(fields[3], "suppress") || !strcmp(fields[3], "resume")) && ParseBoolean(fields[4], &second_id)) {
+        int resume = !strcmp(fields[3], "resume");
+        result = BridgeFeatureState((ProSolid)model, reference_id, resume, second_id);
+        if (result == PRO_TK_NO_ERROR && !second_id) FollowEdit(model, resume ? reference_id : 0);
+        return result;
     }
     if (!strcmp(fields[0], "sketch") &&
         (count == 4 || (ParseSketchPlacement(fields, count, 6, &sketch_placement) &&
@@ -2378,6 +2782,10 @@ static ProError Execute(char *request)
         result = BridgeCircleSketchCreate((ProSolid)model, center_u, center_v, diameter,
                                           &sketch_placement, &feature, &reference_id);
         if (result == PRO_TK_NO_ERROR) ReplyAdd(",\"curve_id\":%d", reference_id);
+    } else if (!strcmp(fields[0], "ring_sketch") && ParseSketchPlacement(fields, count, 6, &sketch_placement) &&
+               ParseLength(fields[2], 1, &center_u) && ParseLength(fields[3], 1, &center_v) &&
+               ParseLength(fields[4], 0, &width) && ParseLength(fields[5], 0, &height) && width > height) {
+        result = BridgeRingSketchCreate((ProSolid)model, center_u, center_v, width, height, &sketch_placement, &feature);
     } else if (!strcmp(fields[0], "arc") && ParseSketchPlacement(fields, count, 7, &sketch_placement) &&
                ParseLength(fields[2], 1, &center_u) &&
                ParseLength(fields[3], 1, &center_v) && ParseLength(fields[4], 0, &width) &&
@@ -2413,9 +2821,14 @@ static ProError Execute(char *request)
                                    !strcmp(fields[5], "surface"), &created_id);
     } else if (!strcmp(fields[0], "fill_surface") && count == 3 && ParseInteger(fields[2], 1, &reference_id)) {
         result = BridgeFillSurfaceCreate((ProSolid)model, reference_id, &created_id);
-    } else if (!strcmp(fields[0], "extrude_surface") && count == 4 && ParseInteger(fields[2], 1, &reference_id) &&
+    } else if (!strcmp(fields[0], "thicken") && count == 5 && ParseInteger(fields[2], 1, &reference_id) &&
+               ParseLength(fields[3], 0, &depth) && (!strcmp(fields[4], "both") || !strcmp(fields[4], "one") || !strcmp(fields[4], "two"))) {
+        result = BridgeThicken((ProSolid)model, reference_id, depth,
+            !strcmp(fields[4], "both") ? 0 : !strcmp(fields[4], "one") ? -1 : 1, &created_id);
+    } else if (!strcmp(fields[0], "extrude_surface") && (count == 4 || (count == 5 && ParseExtrudeDirection(fields[4], &extrude_direction))) &&
+               ParseInteger(fields[2], 1, &reference_id) &&
                ParseLength(fields[3], 0, &depth)) {
-        result = BridgeExtrudeSurfaceCreate((ProSolid)model, reference_id, depth, &created_id);
+        result = BridgeExtrudeSurfaceCreate((ProSolid)model, reference_id, depth, extrude_direction, &created_id);
     } else if (!strcmp(fields[0], "hole") && count == 7 && ParseInteger(fields[2], 1, &reference_id) &&
                ParseLength(fields[3], 1, &width) && ParseLength(fields[4], 1, &height) &&
                ParseLength(fields[5], 0, &diameter) &&
@@ -2438,6 +2851,21 @@ static ProError Execute(char *request)
     } else if (!strcmp(fields[0], "round") && count == 4 && ParseInteger(fields[2], 1, &reference_id) &&
                ParseLength(fields[3], 0, &width)) {
         result = BridgeRoundCreate((ProSolid)model, reference_id, width, &created_id);
+    } else if (!strcmp(fields[0], "mirror_quilt") && count == 4 && ParseInteger(fields[2], 1, &reference_id) &&
+               ParseInteger(fields[3], 1, &second_id)) {
+        result = BridgeMirrorQuiltCreate((ProSolid)model, reference_id, second_id, &created_id);
+    } else if (!strcmp(fields[0], "linear_pattern") && (count == 6 || count == 9) &&
+               ParseInteger(fields[2], 1, &reference_id) && ParseInteger(fields[3], 1, &second_id) &&
+               ParseLength(fields[4], 1, &width) && fabs(width) >= 1e-6 &&
+               ParseInteger(fields[5], 2, &instance_count) && instance_count <= 100) {
+        int plane = 0, rows = 1;
+        height = 0.0;
+        if (count == 9 && (!ParseInteger(fields[6], 1, &plane) || plane == second_id ||
+            !ParseLength(fields[7], 1, &height) || fabs(height) < 1e-6 ||
+            !ParseInteger(fields[8], 2, &rows) || rows > 100 / instance_count)) return PRO_TK_BAD_INPUTS;
+        result = BridgeLinearPatternCreate((ProSolid)model, reference_id, second_id, width, instance_count,
+                                           plane, height, rows, &created_id);
+        if (result == PRO_TK_NO_ERROR) ReplyAdd(",\"seed_feature_id\":%d,\"pattern_count\":%d", reference_id, instance_count * rows);
     } else if (!strcmp(fields[0], "circular_pattern") && count == 5 && ParseInteger(fields[2], 1, &reference_id) &&
                ParseInteger(fields[3], 1, &second_id) && ParseInteger(fields[4], 2, &instance_count) && instance_count <= 100) {
         result = BridgeCircularPatternCreate((ProSolid)model, reference_id, second_id, instance_count, &created_id);
@@ -2666,6 +3094,10 @@ static VOID CALLBACK PollQueue(HWND window, UINT message, UINT_PTR id, DWORD ela
     active = GetActiveWindow();
     if (active && GetClassNameW(active, window_class, 20) && !wcscmp(window_class, L"#32770")) return;
     busy = 1;
+    if (BridgeDeliveryRestoreWindow()) {
+        busy = 0;
+        return;
+    }
     if (repaint_window != PRO_VALUE_UNUSED) {
         int current;
         ProMdl active_model, window_model;
@@ -2757,6 +3189,7 @@ int BridgeInitialize(int argc, char **argv, char *version, char *build, wchar_t 
 void BridgeTerminate(void)
 {
     if (timer_id) KillTimer(NULL, timer_id);
+    BridgeClearPairFocus();
     ProNotificationUnset(PRO_MDL_RENAME_POST);
     ProNotificationUnset(PRO_MDL_ERASE_POST_ALL);
     while (managed_parts != NULL) {

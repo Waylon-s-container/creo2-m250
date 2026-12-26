@@ -1,16 +1,25 @@
 # Creo 2.0 M250 MCP
 
-这个项目把 Creo Parametric 2.0 M250（64 位）接入 MCP。Codex 或其他 MCP 客户端通过标准输入输出连接 `server.mjs`，Node.js 服务把请求写入会话队列，Creo 进程中的 C TOOLKIT 插件读取队列并创建原生特征。生成的 `.prt` 和 `.asm` 保留可编辑的 Creo 特征树，装配文件还可保存组件放置约束和命名爆炸视图。
+通过 Codex 等 MCP 客户端操作 **Creo Parametric 2.0 M250 x64**。可以从草图、拉伸和打孔开始建模，也可以检查已有装配的间隙、导出 BOM、生成三视图和发布包。保存的 `.prt` 和 `.asm` 保留可编辑的原生特征树、组件约束和命名爆炸视图。
 
-当前 MCP 版本为 **1.9.0**，桥接协议为 **9**。专用 Creo 会话提供 **52 个工具**，可在每步建模后自动对焦刚修改的特征或组件。通过桌面图标打开的 Creo 支持 **17 个只读工具**，可查零件特征、几何、参数、装配约束、BOM、干涉、嵌套组件位姿、包络和质量属性。
+**MCP v2.2.0 · 桥接协议 9**　首次使用请先[编译并注册](#快速开始)。已安装旧版可直接查看[升级步骤](#从旧版升级)。
 
-- [快速开始](#快速开始)
-- [读取普通窗口的模型](#读取普通窗口的模型)
-- [界面语言与视图](#界面语言与视图)
-- [多层装配与质量属性](#多层装配与质量属性)
-- [当前 MCP 接口](#当前-mcp-接口)
-- [连接排查](#连接排查)
-- [验证](#验证)
+| 使用场景 | 启动方式 | 可用工具 |
+| --- | --- | --- |
+| 查已有模型、分析装配、导出 BOM 或记录快照 | [用桌面图标打开 Creo](#读取普通窗口的模型) | 25 个只读或本地工具，不自动保存模型 |
+| 建模、改尺寸、装配、对焦、截图、出图或发布 | [用启动脚本打开专用会话](#启动建模会话) | 73 个工具，默认在每步建模后对焦修改位置 |
+
+两个窗口同时打开时，MCP 优先连接专用会话。操作前用 `creo_status` 核对 `mode`、`active_model` 和 `available_tools`。
+
+## 版本变化
+
+| MCP 版本 | 专用工具总数 | 本版新增能力 |
+| --- | ---: | --- |
+| **2.2.0** | 73 | [工程图与发布](#工程图与发布) · Excel、CSV 和 JSON 格式的 BOM，快照对比，原生备份，STEP、IGES、STL，A3 三视图及 ZIP 发布包 |
+| **2.1.0** | 67 | [特征编辑与校核](#特征编辑与校核) · 独立副本、批量尺寸预检与修改、草图比例、拉伸翻转、抑制与恢复、直孔阵列、曲面组镜像与加厚、钣金展开长度 |
+| **2.0.0** | 56 | [装配间隙与禁布区](#装配间隙与禁布区) · 最近点测量、批量间隙检查、禁布区检查、双件高亮和带截图的报告 |
+
+[界面语言与视图](#界面语言与视图) · [装配组件与约束](#装配组件与约束) · [多层装配与质量属性](#多层装配与质量属性) · [当前 MCP 接口](#当前-mcp-接口) · [连接排查](#连接排查) · [验证](#验证)
 
 ## 环境要求
 
@@ -28,13 +37,22 @@
 .\build.ps1
 ```
 
-构建生成专用会话插件 `bin/1.9.0/creo2_agent.dll` 和桌面只读程序 `bin/1.9.0/creo2_reader.exe`。需要安装 M250 TOOLKIT 的 `protk_dll.lib`、`protoolkit.lib` 和 `pt_asynchronous.lib`。如果依赖安装在其他位置，可以给 `build.ps1` 指定 `-CreoRoot`、`-VisualCpp`、`-VisualCppHeaders` 和 `-WindowsSdk`，也可以用 `-ToolRoot` 指向脚本支持的 VC++ 2010 和 Windows SDK 7.1 解包目录。若改用其他 Creo 安装路径，启动时也要传入对应的 `-CreoRoot`。
+构建生成专用会话插件 `bin/2.2.0/creo2_agent.dll` 和桌面只读程序 `bin/2.2.0/creo2_reader.exe`。需要安装 M250 TOOLKIT 的 `protk_dll.lib`、`protoolkit.lib` 和 `pt_asynchronous.lib`。如果依赖安装在其他位置，可以给 `build.ps1` 指定 `-CreoRoot`、`-VisualCpp`、`-VisualCppHeaders` 和 `-WindowsSdk`，也可以用 `-ToolRoot` 指向脚本支持的 VC++ 2010 和 Windows SDK 7.1 解包目录。若改用其他 Creo 安装路径，启动时也要传入对应的 `-CreoRoot`。
 
-**从 1.7.2 升级**时可保留原注册和会话目录。编译新版后，保存工作并退出旧的专用 Creo，用本版启动脚本重新打开同一目录，再重启 MCP 客户端。版本目录允许先编译再换版。运行中的进程仍使用启动时加载的插件和工具定义。
+### 从旧版升级
+
+从 v1.7.2、v1.9.0、v2.0.0 或 v2.1.0 升级时，可以沿用原会话目录及其中的模型。插件按版本存放，允许先编译新版再切换。
+
+1. 运行 `codex mcp get creo2-m250 --json`，记下 `transport.args` 中的 `server.mjs` 路径和 `--session` 后的目录。
+2. 在新版源码目录运行 `.\build.ps1`。若脚本路径未变，保留原注册。若换了源码目录，按[首次注册](#首次注册)更新服务路径，将 `$sessionDirectory` 设为上一步记下的绝对路径。
+3. 保存工作并退出旧的专用 Creo。按[启动建模会话](#启动建模会话)重新打开原会话目录，再完全退出并重启 Codex。
+4. 调用 `creo_status`，核对 `server_version` 和 `bridge_version` 均为 `2.2.0`，且 `upgrade_required` 为 `false`。
+
+`server_version` 来自 MCP 客户端启动的 Node.js 服务，`bridge_version` 来自 Creo 启动时加载的插件。两者可以使用相同的协议 9 却支持不同的工具。若只有一端显示新版，请核对另一端的启动路径并重启对应程序。仅更新磁盘文件不会替换已加载的服务和插件。
 
 ### 首次注册
 
-在同一个 PowerShell 中注册 MCP。可以将示例的 `session` 换成任意符合上述路径要求的本地目录。
+在同一个 PowerShell 中用 Codex CLI 注册 MCP。可以将示例的 `session` 换成任意符合上述路径要求的本地目录。
 
 ```powershell
 $nodeRuntime = (Get-Command node).Source
@@ -59,7 +77,7 @@ $sessionDirectory = $registration.transport.args[2]
 
 ### 确认连接
 
-在 Codex 中让 Agent 调用 `creo_status`。确认 `connected: true`、`mode: "dedicated"`、`protocol: 9`，且 `server_version` 和 `bridge_version` 均为 `1.9.0`，再发出建模请求。
+在 Codex 中让 Agent 调用 `creo_status`。确认 `connected: true`、`mode: "dedicated"`、`protocol: 9`，且 `server_version` 和 `bridge_version` 均为 `2.2.0`，再发出建模请求。
 
 > 用 `creo2-m250` 新建 `plate_01`。在 XY 平面画一个 100 × 60 mm 的矩形，向 +Z 拉伸 12 mm。在顶面 X=12、Y=−8 mm 处创建 Ø8 mm 通孔。保存原生零件，并列出草图、拉伸和孔三个特征。
 
@@ -81,7 +99,7 @@ $sessionDirectory = $registration.transport.args[2]
 
 专用会话默认使用 `follow: "auto"`。新建、打开模型和切换爆炸状态时显示全貌。每条创建特征、修改尺寸、放置组件、更新约束的命令完成后，插件会请求显示目标模型，在保留观察方向的前提下，根据刚修改的特征或直属组件计算视窗中心和缩放，然后重绘并主动刷新。刷新发生在每条建模命令完成时。单个特征内部的求解过程不会逐帧显示。
 
-局部自动放大最多为整模适配的 4 倍，手动指定特征最多为 10 倍。每次从整模适配重新计算，避免连续命令累乘。特征已经足够大时保留全貌，无法定位几何时自动模式也回到全貌。查询和保存保持现有视角。
+局部自动放大最多为整模适配的 4 倍，手动指定特征最多为 10 倍。每次从整模适配重新计算，避免连续命令累乘。特征已经足够大时保留全貌，无法定位几何时自动模式也回到全貌。普通查询和保存保持现有视角。显式请求截图时会定位到测量对象。
 
 | 想看到的画面 | `creo_view_focus` 示例参数 |
 | --- | --- |
@@ -102,12 +120,85 @@ $sessionDirectory = $registration.transport.args[2]
 | `The Creo bridge is not running in this session` | 核对 Creo 启动命令的 `-Session` 和 MCP 注册的 `--session`。确认该目录中出现了 `ready.json`，也可在 `models` 下最新的 `trail.txt.*` 中检查 `Creo2_MCP` 的初始化。 |
 | `The Creo bridge PID … is unavailable` | 专用会话进程已退出。若 `connected: true` 且 `mode: "desktop_read_only"`，可继续读取装配。需要建模时按同一会话目录启动专用 Creo，插件会写出新的 `ready.json`。请勿手工替换 PID。 |
 | `Multiple Creo sessions matched` | 检测到多个匹配会话。确认目标会话，保留一个需要读取的 Creo 实例，或使用指定目录的专用会话。 |
-| `Build bin/1.9.0/creo2_reader.exe` | 用当前版本的 `build.ps1` 编译，确认脚本所在目录下存在 `bin/1.9.0/creo2_reader.exe`。 |
+| `Build bin/2.2.0/creo2_reader.exe` | 用当前版本的 `build.ps1` 编译，确认脚本所在目录下存在 `bin/2.2.0/creo2_reader.exe`。 |
 | `upgrade_required: true` | 服务与专用插件版本不同，`available_tools` 仅列出兼容工具。保存并退出旧的专用 Creo，用新版启动器打开原会话，重启 MCP 客户端。 |
 | `Incompatible Creo bridge session` | 核对 `ready.json` 中的 `protocol` 和 `bridge_version`。若插件仍是旧版，保存并退出专用 Creo，再构建和启动。若新版插件在线而旧聊天仍报错，重启 Codex 以重新加载 MCP 服务。 |
+| `check_loaded_part_origin` | 装配已在内存中加载同名模型，但插件无法确认它来自当前会话的 `models` 目录。核对 Creo 实际加载的文件和搜索路径。保存工作后，在新会话中从同一目录打开总装及引用件。 |
 | Creo 请求超时 | 检查专用 Creo 窗口是否有对话框在等待处理。若超时前发出的是建模请求，先检查特征树，再决定是否重试。 |
 
 若启动环境提示缺少 `asyncoremt.dll`、`baselibmt.dll`、`i18nmt.dll` 或 `utfstrmt.dll`，请从正常 Windows 桌面账户下的 PowerShell 启动专用 Creo 会话。启动脚本会提前拦截 `CodexSandboxOffline` 账户。
+
+## 特征编辑与校核
+
+v2.1 增加 11 个工具。推荐先用 `creo_inspect` 读取特征和驱动尺寸，再用 `creo_copy_part` 为复杂修改建立独立副本。Creo 复制时会在 `session/models` 自动写入副本的首个 `.prt.1` 文件。后续修改需要用 `creo_save_part` 显式保存。
+
+### 在副本上试改装配零件
+
+以底板和 6 个套筒组成的装配为例。先将总装与引用件一起放入专用会话的 `models` 目录。以下名称和尺寸对应测试样件，使用时请替换为自己的模型数据。
+
+1. 用 `creo_open_assembly` 打开 `agent-fixture-22`，用 `creo_assembly_bom` 核对套筒数量和可用数量均为 6。
+2. 用 `creo_open_part` 打开随总装加载的 `agent-sleeve-22`，再用 `creo_copy_part` 复制为 `agent-sleeve-edit-22`。复制不会替换总装中的引用。
+3. 对副本调用 `creo_inspect`，传 `include_mass: false`，确认草图外径是可驱动的 Ø12 mm，记下特征 ID 和尺寸符号。
+4. 用 `creo_redefine_features` 预检外径修改。核对结果后，对同一副本把 `preview` 改为 `false` 再执行。用 `creo_save_part` 保存副本，再用 `creo_open_part` 传 `reload: true` 从磁盘重开。
+5. 复核副本外径 Ø14 mm、原件外径 Ø12 mm、两者内径均为 Ø6 mm。重新读取总装 BOM，确认 6 个实例仍引用原件。
+
+第 4 步的预检参数如下，实际的 `feature_id` 和 `dimension_symbol` 取自第 3 步。
+
+```json
+{
+  "model": "agent-sleeve-edit-22",
+  "preview": true,
+  "changes": [
+    { "feature_id": 40, "dimension_symbol": "OUTER_DIAMETER_40", "expected_value": 12, "value_mm": 14 }
+  ]
+}
+```
+
+### 批量修改驱动尺寸
+
+一次修改矩形宽度和拉伸深度时，可将两个尺寸放入同一组 `changes`。请将示例中的 ID 和符号替换为实际查询值。
+
+```json
+{
+  "model": "plate_trial",
+  "preview": true,
+  "changes": [
+    { "feature_id": 41, "dimension_symbol": "RECT_WIDTH_41", "expected_value": 100, "value_mm": 110 },
+    { "feature_id": 54, "dimension_id": 27, "expected_value": 12, "value_mm": 15 }
+  ]
+}
+```
+
+- `creo_redefine_features` 每批处理同一零件 1 到 24 个驱动尺寸。长度、直径、半径用 `value_mm`，角度用 `value_deg`。可选 `expected_value` 防止覆盖已变动的尺寸。实际执行时统一再生、逐项读回，失败后尝试恢复原值。若恢复失败，暂停保存并重新检查模型。
+- 批量改尺寸、设置比例、翻转拉伸和抑制或恢复均默认 `preview: true`。预检只核对输入和引用，不会试算再生。确认预检结果后显式传 `preview: false` 执行。建模、阵列和单尺寸修改直接执行。
+- 矩形高宽比只适用于保留本工具原始居中关系的草图。设为 0 解除联动。环形草图保留同心约束，内径必须小于外径。几何约束可查询，暂不提供任意约束求解或任意轮廓编辑。
+- 线性阵列以活动直孔为种子，方向取自基准面法线，需垂直于孔轴。间距可带符号，双向阵列同时传入第二组基准面、间距和数量。每方向至少 2 个，含种子总计最多 100 个。镜像适用于曲面组。
+- 查询钣金展开长度不会改变当前成形状态。需要比较两种状态时，可分别在原生平整形态抑制和恢复后读取包络、板厚和可用的展开长度。几何或材料数据不可用时请检查相应字段和错误码。
+
+## 工程图与发布
+
+v2.2 增加六个工具，输出到注册会话的 `reports`、`snapshots` 或 `releases` 目录。工具为每次导出创建新目录，不接受自定义输出路径。日常查询和对比可直接使用普通 Creo 窗口。原生备份、出图、中性格式导出和整包发布需要用新版启动器打开专用会话，并在其中新建或打开受管模型。
+
+| 操作 | 工具 | 示例参数 |
+| --- | --- | --- |
+| 导出物料清单 | `creo_export_bom` | `{"assembly":"fixture_01"}` |
+| 记录零件或装配 | `creo_model_snapshot` | `{"model":"fixture_01","model_type":"assembly","label":"第一轮装配"}` |
+| 对比两个快照 | `creo_compare_snapshots` | `{"before_id":"0123456789abcdef01234567","after_id":"1123456789abcdef01234567"}` |
+| 导出单种格式 | `creo_export_model` | `{"model":"plate_01","format":"step"}` |
+| 生成工程图 | `creo_create_drawing` | `{"model":"plate_01"}` |
+| 生成发布包 | `creo_release_package` | `{"model":"fixture_01","model_type":"assembly","label":"装配评审"}` |
+
+**先保存快照，再执行变更。** 对同一名称、类型的模型，在变更前后各调用一次 `creo_model_snapshot`。将返回的两个 `snapshot_id` 填入示例中的 ID 位置。对比可离线执行，按特征 ID、尺寸 ID 和多层实例路径输出增加、删除、修改项。MCP 最多返回前 100 项，完整结果见 `html_path` 和 `json_path`。快照保留已读取的特征、尺寸、包络和位姿等信息，无法据此恢复完整几何。恢复用模型请选择原生备份。
+
+**检查 BOM 质量数据。** `bom.xlsx` 含物料汇总和实例明细，另有 `bom.csv`、`instances.csv`、`bom.json`。总装坐标单位为 mm。`complete` 反映装配树是否完整，请同时检查可用数量、受抑制项和单个实例的读取错误。BOM 导出、快照和发布包默认 `include_mass: false`，避免首次质量计算改变模型状态。显式传 `true` 后，只有 `density_status: "assigned"` 的行在表格中显示 kg，空白表示质量未经确认或不可用。JSON 保留原始数据。前后快照的质量选项必须一致。
+
+**核对图纸与引用。** 工程图依赖 M250 的 `a3_drawing.drw` 模板和适用的模型方向。先在 Creo 处理启动时的“检索”对话框。出图创建原生三视图，自动备份所引用的模型，并尝试生成 PDF。零件有合适的全长直边时，最多标注三个轴向外形尺寸。装配图不自动标尺寸。返回的 `view_count`、`dimension_count` 和 `scale` 用于核对结果，`pdf_error` 和 `title_error` 表示可选输出存在问题。孔位、加工公差、材料和图签仍需工程审核。
+
+**选择导出格式。** 单文件工具 `creo_export_model` 的 `format` 默认是 `step`，还可选 `iges`、`stl` 或 `native`。`model_type` 默认是 `part`，装配需指定 `assembly`。发布包的 `formats` 默认包含 `native`、`step`、`iges`、`drawing`，可按需添加 `stl`。选择 `drawing` 时已包含原生备份。
+
+STEP 支持实体和曲面组。当前 IGES 和 STL 导出要求模型中存在实体，分别输出曲面表示和二进制网格。**只有曲面组时**，请向 `creo_release_package` 显式传入 `"formats": ["native", "step"]`，避免默认的 IGES 导出因缺少实体而失败。
+
+**复核发布包。** 发布前后会核对会话、模型版本标记和快照，装配还会检查分页结果和原生引用。请求失败时目录中可能保留已生成的文件，请勿将中间目录当作发布包。成功后检查 `complete`，再解压 `zip_path` 指向的 `release.zip`。用 `summary.html` 浏览文件及警告，用 `manifest.json` 核对字节数和 SHA-256。包内还含 `snapshot.json`、`operations.json` 和所选工程文件，装配包另含 BOM。每个输入文件上限 256 MiB，总计上限 1 GiB。外发前请核对接收权限以及原生模型、PDF 和中性文件中可能保留的作者和计算机信息。
 
 ## 当前 MCP 接口
 
@@ -125,6 +216,23 @@ $sessionDirectory = $registration.transport.args[2]
 | `creo_component_mass_properties` | 读取实例在总装中的质心、惯量、主轴和质量属性 |
 | `creo_assembly_mass_properties` | 读取整机质量、体积、质心和惯量，提示核对组件材料 |
 | `creo_new_part` | 新建毫米制零件。默认 `part_type: "solid"`，钣金件用 `part_type: "sheet_metal"` |
+| `creo_copy_part` | 将受管零件按 `new_name` 复制到独立模型并生成初始版本 |
+| `creo_sketch_constraints` | 读取草图几何约束、引用、关系及截面和特征的尺寸映射 |
+| `creo_set_sketch_ratio` | 用原生关系保持矩形的 `height_per_width`，传 0 解除 |
+| `creo_redefine_features` | 预检或批量修改驱动尺寸，支持按 ID 或符号选择 |
+| `creo_flip_extrusion` | 反向重定义没有下游引用的拉伸，保留特征 ID |
+| `creo_feature_state` | 预检、抑制或恢复独立特征，检查 `blocking_ids`，避免级联修改 |
+| `creo_ring_sketch` | 创建同心双圆，使用 `outer_diameter_mm` 和 `inner_diameter_mm` |
+| `creo_linear_pattern` | 以直孔和基准面为输入，创建一维或二维原生阵列 |
+| `creo_mirror_quilt` | 用 `quilt_id` 和 `datum_plane_id` 创建关联曲面组镜像 |
+| `creo_thicken` | 按 `thickness_mm` 加厚曲面组，`side` 可选 `one`、`two`、`both` |
+| `creo_sheet_metal_info` | 读取钣金板厚、材料、当前包络尺寸和可用的折弯展开长度 |
+| `creo_export_bom` | 导出汇总及实例级 BOM，支持 XLSX、CSV 和 JSON |
+| `creo_model_snapshot` | 记录当前零件或装配的快照，返回会话内可用的快照编号 |
+| `creo_compare_snapshots` | 比较两份快照，输出 HTML 和 JSON 变更报告 |
+| `creo_export_model` | 导出 STEP、IGES、二进制 STL 或原生备份 |
+| `creo_create_drawing` | 生成 A3 原生三视图、引用备份和可用时的 PDF |
+| `creo_release_package` | 同批输出模型、快照、操作记录、装配 BOM 及校验清单 |
 | `creo_new_assembly` | 新建毫米制原生设计装配 |
 | `creo_assembly_add_component` | 将已有零件或子装配按初始平移和 XYZ 欧拉旋转放入装配，可将组件固定 |
 | `creo_rectangle_sketch` | 在 XY、平面实体面或已有基准面创建矩形草图，修改宽高时保持指定中心 |
@@ -132,12 +240,12 @@ $sessionDirectory = $registration.transport.args[2]
 | `creo_circle_sketch` | 在选定平面按 `diameter_mm` 创建可编辑的闭合圆，返回草图特征 ID 和 `curve_id` |
 | `creo_arc_sketch` | 在选定平面按 `radius_mm`、`start_angle_deg` 和 `sweep_angle_deg` 创建可编辑的开口圆弧，返回草图特征 ID 和 `curve_id` |
 | `creo_datum_axis` | 创建平行 X、Y 或 Z 的原生基准轴，返回 `axis_id`。Z 轴穿过原点 |
-| `creo_extrude` | 引用单闭环平面草图，沿草图平面的一侧创建实体盲拉伸 |
+| `creo_extrude` | 引用闭合平面草图创建实体盲拉伸，支持同心环形双轮廓 |
 | `creo_extrude_cut` | 引用闭合平面草图，沿草图平面的一侧做原生拉伸切除，支持盲切和贯穿 |
 | `creo_revolve` | 引用已有的 XY 闭合草图和共面轴，按指定角度创建实体或旋转曲面 |
 | `creo_sweep` | 沿一条草图直线、单段开口圆弧或实体直边扫描固定直径的圆截面，支持实体和曲面 |
 | `creo_fill_surface` | 从已有平面闭合草图创建原生填充曲面，保留草图关联 |
-| `creo_extrude_surface` | 从已有 XY 闭合草图沿 +Z 创建两端开口的侧壁曲面，保留草图和拉伸深度 |
+| `creo_extrude_surface` | 从开放或闭合草图创建侧壁曲面，支持草图正反法向及平行 XY 时的 ±Z |
 | `creo_through_hole` | 在拉伸顶面创建可编辑直通孔；支持边缘相对定位和绝对模型坐标定位 |
 | `creo_hole` | 在指定平面实体面上，沿面法向往实体内创建原生直通孔或盲孔 |
 | `creo_slot_cut` | 在任意平面实体面创建带半圆端的原生长圆槽切除；支持盲切和贯穿 |
@@ -159,6 +267,10 @@ $sessionDirectory = $registration.transport.args[2]
 | `creo_assembly_get_constraints` | 查询组件的原生约束、引用路径、几何 ID、基准侧、偏移和放置状态 |
 | `creo_assembly_bom` | 汇总零件和子装配数量，并递归列出组件实例路径与状态 |
 | `creo_assembly_interference` | 用 Creo 精确检查零件实体干涉，返回冲突实例路径和重叠体积 |
+| `creo_minimum_distance` | 测量两个零件实例的最小实体间隙，给出总装坐标系下的最近点或重叠体积 |
+| `creo_assembly_clearance` | 按阈值检查全装配或指定分支，排除明确指定的零件对，按风险和间距排序 |
+| `creo_keepout_check` | 检查已有禁布实体与指定分支或全装配中其他零件的穿透、接触和安全距离 |
+| `creo_focus_pair` | 在专用会话中同时高亮两个零件实例，定位最近点或显示两件全貌，可附截图和报告 |
 | `creo_assembly_create_exploded_view` | 用按顺序执行的平移创建命名爆炸视图，或替换已有视图的动作 |
 | `creo_assembly_show_exploded_view` | 显示指定的原生命名爆炸视图 |
 | `creo_assembly_unexplode` | 恢复正常装配显示，保留已定义的爆炸视图 |
@@ -189,6 +301,8 @@ $sessionDirectory = $registration.transport.args[2]
 - 装配树、组件搜索和模型参数均支持 `offset` 和 `limit`，从 0 开始，每页默认 50 条，最多 100 条。`total` 为筛选后的条数。用 `next_offset` 获取下一页，直到返回 `null`。大装配建议先按名称或路径缩小范围，再开启 `include_bounds` 和 `include_mass`，避免单次查询时间过长。
 - `position` 使用行向量约定，点按 `[x,y,z,1] × position` 转换。前三行的前三列对应局部 X、Y、Z 轴在总装中的方向，第 4 行前三列是以 mm 计的原点。空间查询要求毫米制和刚性变换。`local_bounds_mm` 为局部包络，`bounds_mm` 由局部包络八角变换后取各轴极值，旋转后可能比实际外形大。`size_mm` 是总装坐标下的三轴尺寸，精确干涉应另用 `creo_assembly_interference` 检查。
 - `mass_kg` 单位为 kg，`volume_mm3` 为 mm³，`centroid_mm` 为根坐标下的质心，`local_centroid_mm` 为模型局部质心。`cg_inertia_kg_mm2` 和 `origin_inertia_kg_mm2` 分别为关于质心和根坐标原点的惯量张量。`principal_axes` 每行一个单位方向，和 `principal_moments_kg_mm2` 同序。总装质量直接读取 Creo 计算结果，避免把子装配与内部零件重复累加。
+
+首次计算零件质量属性时，即使模型已保存，M250 也可能把模型标为已修改，还可能将未赋的密度初始化为 1。`creo_inspect` 为兼容既有调用默认计算体积和质心。v2.2 可传 `include_mass: false` 跳过计算，保留特征树、驱动尺寸和包络。需要体积、质量和惯量时可显式传 `true`。查询不会自动保存这些变化。旧插件不支持跳过零件质量计算，请升级后再采集默认零件快照。
 
 **先核实材料密度再使用质量结果。** `density_status` 为 `possible_default` 时，Creo 可能在使用模板默认密度 1。`mmNs` 的质量单位是吨，默认密度会产生极大的质量数值。`unassigned` 和 `invalid` 返回空质量与惯量。`unverified` 和 `assembly_unverified` 表示密度尚未核实，需逐件确认材料后再采用质量、质心和惯量。`assigned` 表示读到了非默认的正密度，仍需检查材料是否符合实际。
 
@@ -261,6 +375,48 @@ $sessionDirectory = $registration.transport.args[2]
 - `status` 使用 Creo 特征状态码。`0` 为活动，`1` 为非活动，`2` 至 `5` 依次为族表、简化表示、Pro/PROGRAM 和常规抑制，`6` 为等待再生，`-1` 为状态不可用。
 - `creo_assembly_interference` 对主表示下完成放置的静态装配执行精确的零件实体干涉检查。在 Creo 中编辑后先完成再生，分析使用已再生的几何和装配位置。精确计算会排除仅相切的接触。`pair_count` 是干涉对数。每条 `pairs` 记录包含 `first` 和 `second` 的模型名、组件路径及 `volume_mm3`。Creo 无法计算某对的重叠体积时，该对的 `volume_mm3` 为 `null`。若当前正在显示爆炸视图，先调用 `creo_assembly_unexplode`，再进行干涉检查。
 
+### 装配间隙与禁布区
+
+> 检查已打开的总装中所有单机与侧板的间隙，要求至少 3 mm。列出穿透、接触候选和低于阈值的零件对，按严重程度和间距排序。给出每个实例的路径、最近点及计算失败清单，生成一份中文报告。
+
+先用 `creo_assembly_tree` 或 `creo_component_search` 核对实例路径。路径从顶层装配开始，每一级填写该层组件的特征 ID。下表中的装配名、ID 和阈值仅为示例。
+
+| 场景 | 工具 | 调用参数 |
+| --- | --- | --- |
+| 测量两次插入同一子装配后的两个零件 | `creo_minimum_distance` | `{"assembly":"fixture","first_path":[40,40],"second_path":[43,40]}` |
+| 全装配筛查，保留当前视角并生成报告 | `creo_assembly_clearance` | `{"assembly":"fixture","threshold_mm":3,"report":true}` |
+| 检查一个分支与侧板，排除一对已核实的接触件 | `creo_assembly_clearance` | `{"assembly":"fixture","first_path":[40],"second_path":[44],"threshold_mm":3,"exclude_pairs":[{"first_path":[40,40],"second_path":[44]}]}` |
+| 检查预留空间与一个子装配 | `creo_keepout_check` | `{"assembly":"fixture","keepout_path":[45],"under_path":[40],"threshold_mm":2}` |
+| 定位最近点并导出带图报告 | `creo_focus_pair` | `{"assembly":"fixture","first_path":[40,40],"second_path":[44],"threshold_mm":4,"mode":"nearest","screenshot":true,"report":true}` |
+
+**检查范围**
+
+- 要求毫米制、刚性放置、主表示、非爆炸、非动态、BOM 完整且已完成再生。编辑后先在 Creo 中完成再生，再重新检查。读取不会自动再生。遇到 `regenerate_assembly_and_components_before_clearance` 时，请核对总装、子装配和零件的再生状态。某些带循环引用或分析特征的装配可能持续处于待再生状态。
+- `creo_minimum_distance` 和 `creo_focus_pair` 要求两个不同的末级零件实例。批量检查的 `first_path` 和 `second_path` 各自可指向零件或整个分支，省略或 `[]` 代表总装。重复组合只检查一次，跳过自身。
+- `keepout_path` 必须指向装配里已有的单个实体零件，例如接插件维护空间的占位实体。检查对象为 `under_path` 下的活动零件，默认检查其余全部零件。禁布实体始终是结果中的 `first`。检查基于当前位置，不会创建占位体，也不评估运动轨迹或拆装通道。
+- 两项批量检查均可用 `exclude_pairs` 排除最多 16 对范围内的末级零件实例，正反顺序等效。**排除整对零件也会跳过两者其他面的干涉**，不能用来仅豁免某一安装面。重复、路径错误或超出范围的排除项会报错。
+- `threshold_mm` 取值 0 到 100000 mm，单对测量和定位默认 0，批量检查必填。仅检查实体，曲面组和网格不参与。没有实体的零件不计为通过。
+
+**如何判断结果**
+
+先看 `complete`、`counts.failed` 和 `pair_count`。没有可检查的零件对或计算不完整时，不能认定间隙达标。完整检查中，`pairs[0]` 是最需要复核的实测零件对。距离、坐标和重叠体积均来自当前 Creo 模型，结果受几何精度影响，临界值请按工程公差复核。
+
+| `status` | 含义 |
+| --- | --- |
+| `interference` | 检出正重叠体积，`volume_mm3` 单位为 mm³。间隙记 0，`points_mm` 为空 |
+| `contact_candidate` | 无正重叠体积且距离接近 0（不超过 1e-8 mm），需结合安装关系判断 |
+| `insufficient` | 存在正间隙，低于阈值。比较时留出 1e-9 mm 的浮点误差 |
+| `pass` | 达到阈值。正间隙等于阈值时通过 |
+| `failed` | 批量检查中该对无法计算。查看 `stage` 和 `code`，结果标记 `complete: false`。单对测量失败直接报错 |
+
+`pair_count` 是排除后实际检查的组合数，等于 `screened_count + measured_count`。包络间距下界同时超过阈值和当前实测最小值时，后续更远的组合只计入 `screened_count` 和 `counts.pass`。`pairs` 只列出进入原生测量的组合，穿透优先，失败记录在最后。`points_mm` 的两个点对应 `first` 和 `second`，坐标均相对顶层装配。单次上限为 100000 对候选、512 对实测。超过限制或遇到超时时，按分支缩小范围，检查跨分支组合时也要分别指定两端。
+
+**跟焦、截图与报告**
+
+- 普通窗口支持上述三种测量和 `report: true`，不移动视角。`creo_focus_pair` 或任一工具的 `screenshot: true` 需要在专用会话中先新建或打开目标装配。请求截图时自动定位排序后的第一对成功测量结果。
+- `mode: "nearest"` 默认围绕最近点留出局部空间，`mode: "pair"` 取两件整体。穿透或无有效最近点时取两件整体。两种模式都保留观察方向，缩放最高 10 倍。`view.applied` 记录实际使用的 `nearest`、`pair` 或 `fit`。窗口重绘可能清除临时标记，可再次定位。原生 JPEG 可能省略测距辅助线，准确端点以 `points_mm` 为准。
+- `report` 和 `screenshot` 默认为 `false`，可单独请求。输出在当前会话的 `reports` 目录。`report.html_path` 是可打印的离线中文报告，包含成功截取的 JPEG。`report.json_path` 保留原始读数，`screenshot_path` 指向原图。报告或截图写入出错时检查 `report_error` 或 `screenshot_error`。分享前请核对模型名称、路径和截图内容。
+
 ### 命名爆炸视图
 
 `creo_assembly_create_exploded_view` 接受 1 到 32 个平移动作，按数组顺序执行。`path` 选中直属或嵌套组件。`x_mm`、`y_mm`、`z_mm` 以根装配坐标系为准，省略的分量为零，每个动作至少有一个非零分量。默认立即显示新视图，可用 `activate: false` 创建并保留当前显示状态。修改已有视图时，用原名称和 `replace: true` 提交完整的动作列表。
@@ -284,11 +440,11 @@ $sessionDirectory = $registration.transport.args[2]
 
 重开当前显示的零件时，Creo 会短暂切换到公制模板，读盘完成后切回目标零件。
 
-装配同样保存在会话的 `models` 目录，版本文件为 `.asm.N`。装配通过相对模型名引用组件，复制装配时需要带上关联的零件和子装配文件。
+装配同样保存在会话的 `models` 目录，版本文件为 `.asm.N`。装配通过相对模型名引用组件，复制装配时需要带上关联的零件和子装配文件。将装配及其引用文件放在同一个 `models` 目录后，可以先用 `creo_open_assembly` 打开总装，再用 `creo_open_part` 打开随总装加载的零件。若同名零件来自其他目录，插件会拒绝接管。需要试改时，用 `creo_copy_part` 建立副本，装配仍引用原零件。
 
 ### 坐标和参数语义
 
-- 四种草图均可传 `surface_id` 或 `datum_plane_id`，每次最多选一项。不传时使用模型 XY。`surface_id` 取自 `creo_geometry.surfaces[].id` 的平面实体面。`datum_plane_id` 取自 `include_references: true` 返回的 `datum_planes[].id`，同一条记录的 `feature_id` 可用于核对父级关系。
+- 草图可传 `surface_id` 或 `datum_plane_id`，每次最多选一项。不传时使用模型 XY。`surface_id` 取自 `creo_geometry.surfaces[].id` 的平面实体面。`datum_plane_id` 取自 `include_references: true` 返回的 `datum_planes[].id`，同一条记录的 `feature_id` 可用于核对父级关系。
 - 指定平面时，草图工具的 `*_x_mm` 和 `*_y_mm` 分别是沿该平面 `u_axis` 和 `v_axis` 的毫米偏移，以 `origin_mm` 为起点。矩形、圆和圆弧的中心默认为局部 `(0, 0)`。矩形的 Creo 特征关系保持指定中心，宽高通过 `RECT_WIDTH_*` 和 `RECT_HEIGHT_*` 修改。
 - 圆的直径通过 `CIRCLE_DIAMETER_*` 修改。圆弧从 +U 向 +V 计角，默认 XY 的方向是从 +X 向 +Y。`start_angle_deg` 范围为 `[-360, 360]`，`sweep_angle_deg` 范围为 `(0, 360)`。用 `ARC_RADIUS_*` 和 `ARC_SWEEP_*` 修改半径和扫过角度。
 - 实体拉伸和切除的 `direction` 支持 `+normal`、`-normal`，方向以草图创建结果和 `creo_inspect` 中的 `section_frame.normal` 为准。默认 `auto` 在平行 XY 的草图上沿模型 +Z，在其他平面上沿 `+normal`。显式 `+z` 和 `-z` 用于平行 XY 的草图。
@@ -339,7 +495,7 @@ $sessionDirectory = $registration.transport.args[2]
 
 ## Creo TOOLKIT API 层
 
-项目使用 Creo 2.0 M250 C TOOLKIT 的原生 API 创建特征。
+MCP 客户端通过标准输入输出连接 `server.mjs`。在专用会话中，Node.js 服务把请求写入会话队列，Creo 进程中的 C TOOLKIT 插件读取队列并调用原生 API。普通窗口查询使用独立的只读程序。
 
 - `reader.cpp` 用 `ProEngineerConnect` 连接唯一匹配的本机 Creo，核对版本，用 `ProMdlInit` 按名称定位已加载的零件或装配，读取后调用 `ProEngineerDisconnect`。
 - 会话和文件：`ProMdlLoad`、`ProMdlCopy`、`ProMdlSave`、`ProMdlErase`、`ProMdlInit`。
@@ -349,9 +505,11 @@ $sessionDirectory = $registration.transport.args[2]
 - 装配约束使用 `ProAsmcompConstraintsGet`、`ProAsmcompConstraintsSet` 和 `ProAsmcomppathTrfGet`。
 - BOM 使用 `ProSolidFeatVisit`、`ProAsmcompMdlNameGet` 和 `ProAsmcompMdlGet` 递归读取组件特征。
 - 精确干涉使用 `ProFitGlobalinterferenceCompute` 和 `ProFitInterferencevolumeCompute`。爆炸视图使用 `ProExpldstateCreate`、`ProExpldstateMovesSet`、`ProExpldstateActivate` 和 `ProAssemblyUnexplode`。
+- `clearance_scan.c` 按实例路径配对并计算包络下界。`assembly_analysis.c` 用 `ProFitInterferenceCompute` 和 `ProFitClearanceCompute` 测量指定两件。双高亮和截图使用 `ProSelectionHighlight` 和 `ProRasterFileWrite`。`clearance-report.mjs` 输出 HTML 与 JSON。
 - 几何和选取：`ProSolidSurfaceVisit`、`ProSolidAxisVisit`、`ProSolidQuiltVisit`、`ProQuiltSurfaceVisit`、`ProSurfaceContourVisit`、`ProEdgeXyzdataEval`、`ProReference`/`ProSelection`。
 - 质量和校验：`ProSolidMassPropertyGet`、`ProSolidOutlineGet`、`ProFeatureStatusGet`、`ProSolidRegenerate`。
 - `model_parameters.c` 通过 `ProParameterVisit`、`ProParameterScaledvalueGet` 和 `ProParameterUnitsGet` 读取模型参数。`spatial_properties.c` 负责单位换算、包络和惯量变换。
+- `delivery.c` 用 `ProMdlBackup`、`ProIntf3DFileWrite`、`ProIntfSliceFileWithOptionsExport`、`ProDrawingFromTmpltCreate` 和 `ProPDFExport` 生成工程文件。`release-files.mjs` 和 `zip.mjs` 输出工作簿、报告及 ZIP，无须额外安装 Node 包。
 - `view_focus.c` 用 `ProMdlWindowGet` 定位窗口，通过 `ProWindowRefit`、`ProViewMatrixGet` 和 `ProWindowPanZoomMatrixSet` 调整视图，完成重绘后调用 `ProWindowDeviceFlush`。
 
 `bridge.c` 负责调度。草图和实体拉伸在 `sketch.c`，拉伸切除在 `cut.c`，基准轴和旋转在 `revolve.c`，扫描在 `sweep.c`，填充和拉伸曲面在 `surface.c`。孔阵列在 `pattern.c`，圆角在 `round.c`。孔、槽、倒角和钣金各有对应的实现文件。Agent 通过模型名、几何 ID 和设计尺寸调用这些命令。
@@ -369,7 +527,7 @@ MCP 负责传输请求和校验工具参数。Creo TOOLKIT 在 Creo 进程内生
 ```powershell
 node --check .\server.mjs
 node --check .\smoke.mjs
-node --test .\desktop-read.test.mjs
+node --test .\desktop-read.test.mjs .\clearance-report.test.mjs .\engineering.test.mjs .\publication.test.mjs .\release-files.test.mjs
 node .\smoke.mjs --session (Join-Path ([IO.Path]::GetTempPath()) ([guid]::NewGuid().ToString()))
 ```
 
@@ -380,13 +538,17 @@ $env:CREO2_READ_ASSEMBLY = 'ASM-FIXTURE-B-01'
 try { node --test .\desktop-read.test.mjs } finally { Remove-Item Env:\CREO2_READ_ASSEMBLY }
 ```
 
-启动专用 Creo 会话后，可以运行实机测试。它会在会话的 `models` 目录创建并保存实体、曲面、钣金和装配样件，检查特征、尺寸、约束和保存重开。下面使用仓库的默认会话目录。自定义会话时，把 `$sessionDirectory` 改为启动 Creo 时指定的目录。
+启动专用 Creo 测试会话后，先处理启动时的检索或恢复对话框。完整实机测试会在会话的 `models` 目录创建并保存实体、曲面、钣金和装配样件，检查特征、尺寸、约束和保存重开。完整测试和 `CREO2_DELIVERY_ONLY` 专项测试都会校验生成的 PDF，运行前请确认 A3 模板可用且能导出 PDF。日常出图时，PDF 为可选输出。
+
+下面使用仓库的默认会话目录。自定义会话时，把 `$sessionDirectory` 改为启动 Creo 时指定的目录。
 
 ```powershell
 $sessionDirectory = Join-Path (Get-Location).Path 'session'
 $env:CREO2_LIVE_TEST = '1'
 try { node .\smoke.mjs --session $sessionDirectory } finally { Remove-Item Env:\CREO2_LIVE_TEST }
 ```
+
+在刚启动的专用测试会话中，可设置 `$env:CREO2_REOPEN_ASSEMBLY` 为测试装配名（不带扩展名），再运行 `node .\smoke.mjs --session $sessionDirectory`。该项优先于其他实机测试，要求装配和全部引用零件位于同一 `models` 目录。它按总装、零件、总装的顺序打开模型并复核 BOM，不保存模型。完成后用 `Remove-Item Env:\CREO2_REOPEN_ASSEMBLY` 清除变量。
 
 若只运行装配实机用例，沿用同一个 `$sessionDirectory`。
 
@@ -417,15 +579,21 @@ try { node .\smoke.mjs --session $sessionDirectory } finally { Remove-Item Env:\
 18. 新建、显示、更新、查询和还原命名爆炸视图。重开 `.asm` 后检查约束、BOM 和爆炸视图，并重新按名称显示。
 19. 检查偏心孔的自动放大、关闭跟随后的缩放保持、无效特征 ID 处理、整模恢复和跨模型窗口切换。
 20. 检查两次插入子装配后的完整路径、参数筛选与分页。验证旋转组件的总装坐标、包络、质心、主惯量和惯量张量。
+21. 验证旋转组件的最近点、重复件 30 mm、板件 3 mm 和孔销约 0.5 mm 间隙。区分接触与 128 mm³ 穿透。核对全装配、禁布实体、反向排除、无实体零件、爆炸状态拒绝及重开后的结果。
+22. 验证双对象高亮、最近点与整体定位、JPEG 文件头、HTML 内嵌截图和原始 JSON 数据一致性。
+23. 检查副本隔离、草图比例、批量改尺寸与失败恢复、翻转、抑制恢复、环形草图、阵列、镜像加厚和钣金展开状态。
+24. 用 `$env:CREO2_DELIVERY_ONLY = '1'` 可单独测试工程交付。测试覆盖空模型拒绝、零件及装配三视图、重开、快照差异、重复实例 BOM、默认跳过质量、可选质量、原生引用、STEP、IGES、STL、PDF 和发布文件校验。运行前处理启动恢复对话框，完成后删除该环境变量。
+
+可单独设置 `$env:CREO2_EDIT_ONLY = '1'` 运行 `smoke.mjs` 的编辑与钣金实机测试。测试会在专用会话中创建并保存带随机名称的样件，完成后删除该环境变量。完整回归已包含这些用例。
 
 ## 后续完善路线
 
 优先级建议如下：
 
 1. **实机回归矩阵**：持续覆盖不同 Creo 配置、任意基准朝向和更多零件轮廓。
-2. **扩展原生草图**，支持多轮廓、线性和角度约束，以及引用已有边的稳定选择器。
-3. **扩展特征类型**，支持更多曲线轨迹与自定义截面扫描、边界混合曲面、对称拉伸、壳、拔模、变半径圆角、部分圆周或多排阵列和镜像。
-4. **参数化修改**：批量事务、预览/回滚、尺寸依赖图、按 feature name 查询，以及失败再生时返回更完整的 Creo 错误链。
-5. **装配工程**：扩展装配约束类型与自由度诊断，支持 BOM 导出、大装配干涉范围筛选和爆炸视图旋转编辑。
-6. **工程协作**：模型版本清单、只读打开、锁文件、队列审计日志、命令幂等键和 GitHub Actions 的离线构建/烟测。
+2. **扩展原生草图**，支持任意多轮廓、线性和角度约束，以及引用已有边的稳定选择器。
+3. **扩展特征类型**，支持更多曲线轨迹与自定义截面扫描、边界混合曲面、对称拉伸、壳、拔模、变半径圆角和实体特征镜像。
+4. **参数化修改**，扩展尺寸依赖图、按特征名查询，以及失败再生时的详细诊断。
+5. **装配工程**，扩展安装孔匹配、自动布置、质量预算、约束诊断和装配规则。
+6. **工程协作**，扩展企业图框、孔位标注、公差、审查记录和自动化构建。
 7. **交付质量**：将 TOOLKIT 头文件和本机编译产物留在本地，仓库只提交源码、脚本和文档；增加安装自检脚本，明确 Creo 2.0 M250、x64 和 VC++ 2010 的兼容性。

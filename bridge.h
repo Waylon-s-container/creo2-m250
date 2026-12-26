@@ -39,6 +39,8 @@ ProError BridgeLineSketchCreate(ProSolid solid, double start_x, double start_y,
 ProError BridgeCircleSketchCreate(ProSolid solid, double center_x, double center_y,
                                   double diameter_mm, const BridgeSketchPlacement *placement,
                                   ProFeature *feature, int *curve_id);
+ProError BridgeRingSketchCreate(ProSolid solid, double center_x, double center_y, double outer, double inner,
+                                 const BridgeSketchPlacement *placement, ProFeature *feature);
 ProError BridgeArcSketchCreate(ProSolid solid, double center_x, double center_y, double radius_mm,
                                double start_deg, double sweep_deg, const BridgeSketchPlacement *placement,
                                ProFeature *feature, int *curve_id);
@@ -53,7 +55,8 @@ ProError BridgeRevolveCreate(ProSolid solid, int sketch_id, int axis_id, double 
 ProError BridgeSweepCreate(ProSolid solid, int trajectory_id, int edge, double diameter_mm,
                            int surface, int *feature_id);
 ProError BridgeFillSurfaceCreate(ProSolid solid, int sketch_id, int *feature_id);
-ProError BridgeExtrudeSurfaceCreate(ProSolid solid, int sketch_id, double depth_mm, int *feature_id);
+ProError BridgeExtrudeSurfaceCreate(ProSolid solid, int sketch_id, double depth_mm,
+                                    BridgeExtrudeDirection direction, int *feature_id);
 ProError BridgeHoleCreate(ProSolid solid, int extrude_id, double x_mm,
                           double y_mm, double diameter_mm, int datum_xy, ProFeature *feature);
 ProError BridgeFaceHoleCreate(ProSolid solid, int surface_id, double center_u_mm, double center_v_mm,

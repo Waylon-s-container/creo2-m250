@@ -1,11 +1,11 @@
 import { execFile } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
 import { readFile, readdir, rename, unlink, writeFile } from 'node:fs/promises';
-import { dirname, join, resolve } from 'node:path';
+import { basename, dirname, join, resolve } from 'node:path';
 import { createInterface } from 'node:readline';
 import { setTimeout as delay } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
-import { promisify } from 'node:util';
+import { isDeepStrictEqual, promisify } from 'node:util';
 
 const launchedFrom = dirname(fileURLToPath(import.meta.url));
 const options = process.argv.slice(2);
@@ -16,15 +16,21 @@ const session = resolve(options[1] || process.env.CREO2_BRIDGE_SESSION || join(l
 const queue = join(session, 'queue');
 const models = join(session, 'models');
 const bridgeProtocol = 9;
-const version = '1.9.0';
+const version = '2.2.0';
 const reader = join(launchedFrom, 'bin', version, 'creo2_reader.exe');
 const desktopCommands = ['status', 'inspect', 'geometry', 'assembly_inspect', 'assembly_bom',
   'assembly_geometry', 'assembly_get_constraints', 'assembly_interference', 'model_parameters',
   'assembly_tree', 'component_search', 'component_transform', 'component_coordinates',
-  'component_bounds', 'component_mass_properties', 'assembly_mass_properties', 'part_mass_properties'];
-const newCommands = new Set(['model_parameters', 'assembly_tree', 'component_search', 'component_transform',
+  'component_bounds', 'component_mass_properties', 'assembly_mass_properties', 'part_mass_properties',
+  'minimum_distance', 'assembly_clearance', 'keepout_check', 'sketch_constraints', 'sheet_metal_info'];
+const publicationReads = ['export_bom', 'model_snapshot', 'compare_snapshots'];
+const commands220 = new Set(['export_model', 'create_drawing', 'release_package', 'deliver']);
+const commands210 = new Set(['redefine_features', 'sketch_constraints', 'feature_state', 'sheet_metal_info',
+  'linear_pattern', 'mirror_quilt', 'thicken', 'ring_sketch', 'flip_extrusion', 'copy_part', 'set_sketch_ratio']);
+const commands190 = new Set(['model_parameters', 'assembly_tree', 'component_search', 'component_transform',
   'component_coordinates', 'component_bounds', 'component_mass_properties', 'assembly_mass_properties',
   'part_mass_properties', 'view_focus']);
+const clearanceCommands = new Set(['minimum_distance', 'assembly_clearance', 'keepout_check', 'focus_pair']);
 const runFile = promisify(execFile);
 const mmLimit = 100_000;
 const idLimit = 2_147_483_647;
@@ -51,6 +57,21 @@ const componentPath = { type: 'array', items: positiveId, minItems: 0, maxItems:
   description: 'Ordered component feature IDs from the root assembly. An empty path selects the root assembly.' };
 const instancePath = { ...componentPath, minItems: 1 };
 const instanceFields = { assembly: readName, component_path: instancePath };
+const pairFields = { first_path: instancePath, second_path: instancePath };
+const threshold = { type: 'number', minimum: 0, maximum: mmLimit,
+  description: 'Minimum allowed gap in mm. Zero still checks penetration and possible contact.' };
+const clearanceOutput = {
+  screenshot: { type: 'boolean', default: false,
+    description: 'Explicitly focus and highlight the closest measured pair and save a JPEG. Requires a dedicated, managed assembly.' },
+  report: { type: 'boolean', default: false,
+    description: 'Write a Chinese HTML report and JSON to the session reports directory. Does not change the view on its own.' },
+};
+const singlePair = { ...pairFields, threshold_mm: { ...threshold, default: 0 }, ...clearanceOutput };
+const scanFields = { threshold_mm: threshold, ...clearanceOutput,
+  exclude_pairs: { type: 'array', minItems: 0, maxItems: 16, default: [],
+    description: 'Explicitly exclude entire pairs of leaf part instances, in either order. Each must be in scope.',
+    items: { type: 'object', properties: pairFields, required: Object.keys(pairFields), additionalProperties: false } } };
+const scanScope = { ...componentPath, default: [] };
 const treeFields = { assembly: readName, ...page,
   include_bounds: { type: 'boolean', default: false, description: 'Include conservative bounds in the root frame.' },
   include_mass: { type: 'boolean', default: false, description: 'Include Creo mass properties in the root frame. Prefer small pages.' } };
@@ -80,6 +101,18 @@ const extrudeDirection = { type: 'string', enum: ['auto', '+normal', '-normal', 
 const dimensionField = { type: 'integer', minimum: 0, maximum: idLimit };
 const symbolField = { type: 'string', pattern: '^[A-Za-z_][A-Za-z0-9_]{0,30}(?![\\s\\S])',
   description: 'Exact dimension symbol from creo_inspect, such as RECT_WIDTH_5. Case-insensitive.' };
+const changeField = { type: 'object', properties: {
+  feature_id: positiveId, dimension_id: dimensionField, dimension_symbol: symbolField,
+  value_mm: sizeField, value_deg: angleField,
+  expected_value: { ...offsetField, description: 'Reject edits if the current value in the same unit differs.' },
+}, required: ['feature_id'], allOf: [['dimension_id', 'dimension_symbol'], ['value_mm', 'value_deg']]
+  .map(keys => ({ oneOf: keys.map(key => ({ required: [key] })) })), additionalProperties: false };
+const previewField = { type: 'boolean', default: true, description: 'Validate without changing Creo. Set false to apply.' };
+const snapshotId = { type: 'string', pattern: '^[0-9a-f]{24}(?![\\s\\S])' };
+const releaseLabel = { type: 'string', pattern: '^[^\\u0000-\\u001f\\u007f]{1,80}(?![\\s\\S])' };
+const formats = ['step', 'iges', 'stl', 'native'];
+const massOption = { type: 'boolean', default: false,
+  description: 'Request native mass properties. First calculation in M250 can mark models modified and initialize an unset density to 1. Verify material before use.' };
 const protocols = ['2025-11-25', '2025-06-18', '2025-03-26', '2024-11-05'];
 
 function tool(name, command, description, properties = {}, required = Object.keys(properties), alternatives) {
@@ -101,11 +134,32 @@ function sketchTool(name, command, description, properties, required = Object.ke
 
 const tools = [
   tool('creo_status', 'status', 'Identify the active Creo model, connection mode, version and available tools. A desktop connection is read-only.'),
+  tool('creo_export_bom', 'export_bom', 'Export a loaded assembly BOM and all occurrence paths, locations and optional mass data to XLSX, CSV and JSON.',
+    { assembly: readName, include_mass: massOption }, ['assembly']),
+  tool('creo_model_snapshot', 'model_snapshot', 'Capture the current part features and dimensions or the full assembly tree and placements. Returns a session-local snapshot ID.',
+    { model: readName, model_type: modelType, label: releaseLabel, include_mass: massOption }, ['model']),
+  tool('creo_compare_snapshots', 'compare_snapshots', 'Compare two stored snapshots of the same model. Writes HTML and JSON change reports without connecting to Creo.',
+    { before_id: snapshotId, after_id: snapshotId }),
+  tool('creo_export_model', 'export_model', 'Export a managed model as STEP, IGES, binary STL or a native Creo backup with dependencies to a new session release directory.',
+    { model: nameField, model_type: modelType, format: { type: 'string', enum: formats, default: 'step' } }, ['model']),
+  tool('creo_create_drawing', 'create_drawing', 'Generate an A3 three-view Creo drawing and back up its references. Attempts PDF and overall part dimensions where possible. Check dimension_count and pdf_error.',
+    { model: nameField, model_type: modelType }, ['model']),
+  tool('creo_release_package', 'release_package', 'Package a managed model, snapshot, assembly BOM if applicable, selected formats, logs and a SHA-256 manifest in a ZIP. Drawing includes native references.',
+    { model: nameField, model_type: modelType, label: releaseLabel, include_mass: massOption,
+      formats: { type: 'array', minItems: 1, maxItems: 5, uniqueItems: true, items: { type: 'string', enum: [...formats, 'drawing'] },
+        default: ['native', 'step', 'iges', 'drawing'] } }, ['model']),
   tool('creo_view_focus', 'view_focus', 'In the dedicated session fit a model, focus on a feature or direct component ID, or refresh without zooming. Follow controls subsequent modeling steps for this session.',
     { model: nameField, model_type: modelType, mode: { type: 'string', enum: ['fit', 'feature', 'refresh'], default: 'fit' },
       feature_id: positiveId, follow: { type: 'string', enum: ['keep', 'auto', 'fit', 'off'], default: 'keep' } }, ['model']),
   tool('creo_new_part', 'new', 'Create a millimeter Creo solid or sheet-metal part in the bridge session.',
     { name: nameField, part_type: { type: 'string', enum: ['solid', 'sheet_metal'], default: 'solid' } }, ['name']),
+  tool('creo_copy_part', 'copy_part', 'Copy a managed part with native features to a new name. Creo writes an initial file in the models folder. Save subsequent edits explicitly.',
+    { model: nameField, new_name: nameField }),
+  tool('creo_flip_extrusion', 'flip_extrusion', 'Preview or reverse the direction of an independent solid or surface extrusion in place. Rejects downstream references.',
+    { model: nameField, feature_id: positiveId, preview: previewField }, ['model', 'feature_id']),
+  tool('creo_set_sketch_ratio', 'set_sketch_ratio', 'Link a bridge rectangle height to its width via a native relation. A zero ratio removes the link while preserving the current height. Only original centering relations are accepted.',
+    { model: nameField, sketch_id: positiveId, height_per_width: { type: 'number', minimum: 0, maximum: 1000 }, preview: previewField },
+    ['model', 'sketch_id', 'height_per_width']),
   tool('creo_new_assembly', 'new_assembly', 'Create a native metric Creo design assembly in the bridge session.',
     { name: nameField }, ['name']),
   tool('creo_assembly_add_component', 'assembly_add_component',
@@ -122,6 +176,9 @@ const tools = [
     { model: nameField, start_x_mm: offsetField, start_y_mm: offsetField, end_x_mm: offsetField, end_y_mm: offsetField }),
   sketchTool('creo_circle_sketch', 'circle', 'Create an editable native circle sketch. Returns its sketch feature ID and curve_id.',
     { model: nameField, center_x_mm: centerField, center_y_mm: centerField, diameter_mm: sizeField }, ['model', 'diameter_mm']),
+  sketchTool('creo_ring_sketch', 'ring_sketch', 'Create two concentric closed circles with separate editable diameter dimensions in a single native sketch.',
+    { model: nameField, center_x_mm: centerField, center_y_mm: centerField, outer_diameter_mm: sizeField, inner_diameter_mm: sizeField },
+    ['model', 'outer_diameter_mm', 'inner_diameter_mm']),
   sketchTool('creo_arc_sketch', 'arc', 'Create an editable native open circular arc. Angles run from +X to +Y or from +U to +V. Returns its sketch feature ID and curve_id.',
     { model: nameField, center_x_mm: centerField, center_y_mm: centerField, radius_mm: sizeField,
       start_angle_deg: { type: 'number', minimum: -360, maximum: 360 },
@@ -142,8 +199,20 @@ const tools = [
     ['model', 'diameter_mm'], [['curve_id', 'edge_id']]),
   tool('creo_fill_surface', 'fill_surface', 'Fill an existing closed planar sketch with a native planar quilt linked to the sketch.',
     { model: nameField, sketch_id: positiveId }),
-  tool('creo_extrude_surface', 'extrude_surface', 'Extrude an existing closed XY sketch in +Z as an uncapped native quilt linked to the sketch.',
-    { model: nameField, sketch_id: positiveId, depth_mm: sizeField }),
+  tool('creo_extrude_surface', 'extrude_surface', 'Extrude a linked planar sketch as an uncapped quilt. Open profiles and closed loops are supported. Specify the normal side or a Z direction on XY.',
+    { model: nameField, sketch_id: positiveId, depth_mm: sizeField, direction: extrudeDirection }, ['model', 'sketch_id', 'depth_mm']),
+  tool('creo_thicken', 'thicken', 'Thicken a quilt into native solid material. Get quilt_id from creo_geometry with include_quilts. Side uses Creo quilt orientation.',
+    { model: nameField, quilt_id: positiveId, thickness_mm: sizeField,
+      side: { type: 'string', enum: ['one', 'two', 'both'], default: 'both' } }, ['model', 'quilt_id', 'thickness_mm']),
+  tool('creo_sketch_constraints', 'sketch_constraints', 'Read native geometric constraints, entity references, dimension IDs and feature relations for a standalone sketch.',
+    { model: readName, sketch_id: positiveId }),
+  tool('creo_sheet_metal_info', 'sheet_metal_info', 'Read thickness, current outline, material, walls, bends and available developed lengths without changing the bend state.',
+    { model: readName }),
+  tool('creo_redefine_features', 'redefine_features', 'Preview or jointly edit up to 24 driving dimensions in a part. Resolves IDs or symbols from creo_inspect. Regenerates, verifies and attempts to restore all previous values on failure.',
+    { model: nameField, changes: { type: 'array', minItems: 1, maxItems: 24, items: changeField }, preview: previewField }, ['model', 'changes']),
+  tool('creo_feature_state', 'feature_state', 'Preview or suppress/resume one independent part feature. Returns blocking references in preview. Does not cascade. Also toggles native flat pattern features.',
+    { model: nameField, feature_id: positiveId, action: { type: 'string', enum: ['suppress', 'resume'] }, preview: previewField },
+    ['model', 'feature_id', 'action']),
   tool('creo_through_hole', 'hole', 'Create an editable through-all hole on the extrusion top face at model XY coordinates. Use datum_xy on circular faces.',
     { model: nameField, extrude_id: positiveId, x_mm: offsetField, y_mm: offsetField, diameter_mm: sizeField,
       placement: { type: 'string', enum: ['edge_offset', 'datum_xy'], default: 'edge_offset',
@@ -168,6 +237,12 @@ const tools = [
     { model: nameField, edge_id: positiveId, radius_mm: sizeField }),
   tool('creo_circular_pattern', 'circular_pattern', 'Create a native full-circle, equally spaced pattern of a hole about a datum axis. Use the hole feature ID as the seed. Returns the pattern header feature ID.',
     { model: nameField, seed_feature_id: positiveId, axis_id: positiveId, count: patternCountField }),
+  tool('creo_linear_pattern', 'linear_pattern', 'Pattern a hole along one or two datum plane normals. Spacing is signed. Counts include the seed, with at most 100 holes in total. Supply all three second direction values or none.',
+    { model: nameField, seed_feature_id: positiveId, datum_plane_id: positiveId, spacing_mm: offsetField, count: patternCountField,
+      second_datum_plane_id: positiveId, second_spacing_mm: offsetField, second_count: patternCountField },
+    ['model', 'seed_feature_id', 'datum_plane_id', 'spacing_mm', 'count']),
+  tool('creo_mirror_quilt', 'mirror_quilt', 'Mirror a quilt about a datum plane with an associative native feature. Supply geometry IDs from creo_geometry with include_quilts and include_references.',
+    { model: nameField, quilt_id: positiveId, datum_plane_id: positiveId }),
   tool('creo_set_pattern_count', 'pattern_count', 'Change the number of instances in an existing full-circle pattern in place, preserving its header and seed IDs.',
     { model: nameField, seed_feature_id: positiveId, count: patternCountField }),
   tool('creo_sheet_metal_base_wall', 'sheet_base', 'Create the first flat wall of a sheet-metal part from its existing XY rectangle sketch.',
@@ -178,7 +253,8 @@ const tools = [
       radius_mm: { ...sizeField, description: 'Inside bend radius in millimeters.' } }),
   tool('creo_sheet_metal_flat_pattern', 'sheet_flat', 'Create the native flat pattern after forming. Use creo_geometry to pick the broad planar base wall face to hold fixed.',
     { model: nameField, fixed_surface_id: positiveId }),
-  tool('creo_inspect', 'inspect', 'Read part features, parents, sketch frames, dimensions, volume, centroid and bounds.', { model: readName }),
+  tool('creo_inspect', 'inspect', 'Read features, sketch frames, dimensions and bounds. By default computes volume and centroid, which may mark the model modified in M250. Set include_mass=false to skip the calculation on 2.2 or later.',
+    { model: readName, include_mass: { type: 'boolean', description: massOption.description } }, ['model']),
   tool('creo_model_parameters', 'model_parameters', 'Read typed model parameters and their units. Set model_type to assembly for an assembly or a nested component path.',
     { model: readName, model_type: modelType, component_path: { ...componentPath, default: [] }, ...page }, ['model']),
   tool('creo_assembly_tree', 'assembly_tree', 'Page through all occurrence paths, states and transforms to the root assembly. Suppressed instances have null positions. Repeated subassemblies retain distinct paths.', treeFields, ['assembly']),
@@ -212,6 +288,15 @@ const tools = [
     { assembly: readName }),
   tool('creo_assembly_interference', 'assembly_interference', 'Check exact solid interference in the assembled master representation. Returns colliding part paths and overlap volumes in cubic millimeters. Touching faces do not count.',
     { assembly: readName }),
+  tool('creo_minimum_distance', 'minimum_distance', 'Measure the exact solid clearance of two distinct leaf part paths. Returns closest points in root assembly mm, or penetration volume. Get paths from creo_assembly_tree.',
+    { assembly: readName, ...singlePair }, ['assembly', 'first_path', 'second_path']),
+  tool('creo_assembly_clearance', 'assembly_clearance', 'Check pairs of solid parts between two assembly branches or within the whole assembly. Returns sorted measured pairs and counts safely screened passes. Check complete and counts.failed before using results.',
+    { assembly: readName, first_path: scanScope, second_path: scanScope, ...scanFields }, ['assembly', 'threshold_mm']),
+  tool('creo_keepout_check', 'keepout_check', 'Check one existing solid keepout part against other leaf parts under a branch or the entire assembly. The keepout is always the first part. Static geometry only.',
+    { assembly: readName, keepout_path: instancePath, under_path: scanScope, ...scanFields }, ['assembly', 'keepout_path', 'threshold_mm']),
+  tool('creo_focus_pair', 'focus_pair', 'In a dedicated session measure and highlight two leaf part instances. Frame their closest points or both components. Penetrating parts use the component view.',
+    { assembly: nameField, ...singlePair, mode: { type: 'string', enum: ['nearest', 'pair'], default: 'nearest' } },
+    ['assembly', 'first_path', 'second_path']),
   tool('creo_assembly_create_exploded_view', 'assembly_explode_create', 'Create a named Creo exploded view from ordered XYZ translations in the root assembly frame. Set replace to edit an existing view and activate to display it.',
     { assembly: nameField, name: explodeNameField,
       moves: { type: 'array', items: explodeMoveField, minItems: 1, maxItems: 32 },
@@ -275,6 +360,7 @@ function checkedValue(schema, value, key) {
     if (!Array.isArray(value) || value.length < schema.minItems || value.length > schema.maxItems) {
       throw new Error(`${key} must be an array of ${schema.minItems} to ${schema.maxItems} items.`);
     }
+    if (schema.uniqueItems && new Set(value).size !== value.length) throw new Error(`${key} must contain unique items.`);
     return value.map((item, index) => checkedValue(schema.items, item, `${key}[${index}]`));
   }
   if (schema.enum) {
@@ -287,6 +373,8 @@ function checkedValue(schema, value, key) {
     return value.toLowerCase();
   } else if (schema.type === 'string') {
     if (typeof value !== 'string' || !new RegExp(schema.pattern).test(value)) {
+      if (schema === snapshotId) throw new Error(`${key} must contain 24 lowercase hexadecimal characters.`);
+      if (schema === releaseLabel) throw new Error(`${key} must contain 1 to 80 characters without control characters.`);
       throw new Error(`${key} must match the Creo name or symbol pattern.`);
     }
     if (schema === explodeNameField) return value.toLowerCase();
@@ -314,9 +402,29 @@ function wireReference(reference) {
   return [reference.kind, reference.id, reference.side ?? (reference.kind === 'datum_plane' ? 'yellow' : 'none')];
 }
 
-function argumentsFor(definition, rawArgs) {
-  const args = checkedObject(definition.inputSchema, rawArgs);
+function argumentsFor(definition, args) {
   const { name, inputSchema } = definition;
+  if (name === 'creo_linear_pattern') {
+    const provided = ['second_datum_plane_id', 'second_spacing_mm', 'second_count'].filter(key => Object.hasOwn(args, key));
+    if (provided.length === 1 || provided.length === 2) throw new Error('The second pattern direction needs a plane, spacing and count.');
+    if (args.datum_plane_id === args.second_datum_plane_id) throw new Error('The second datum plane must be different.');
+    if (Math.abs(args.spacing_mm) < 1e-6 || Math.abs(args.second_spacing_mm ?? 1) < 1e-6) throw new Error('Absolute spacing must be at least 0.000001 mm.');
+    if (args.count * (args.second_count ?? 1) > 100) throw new Error('The pattern must contain at most 100 holes.');
+  }
+  if (name === 'creo_copy_part' && args.model === args.new_name) throw new Error('Use a different name for the copy.');
+  if (name === 'creo_redefine_features') {
+    const seen = new Set();
+    const updates = args.changes.flatMap(change => {
+      const selector = change.dimension_id ?? change.dimension_symbol;
+      const key = change.feature_id + ':' + String(selector).toLowerCase();
+      if (seen.has(key)) throw new Error('Duplicate dimension in changes.');
+      seen.add(key);
+      return [change.feature_id, selector, change.value_mm !== undefined ? 'mm' : 'deg',
+        change.value_mm ?? change.value_deg, change.expected_value ?? '-'];
+    });
+    return [args.model, args.preview, ...updates].map(wireScalar);
+  }
+  if (name === 'creo_extrude_surface' && args.direction === 'auto') return [args.model, args.sketch_id, args.depth_mm].map(wireScalar);
   if (name === 'creo_view_focus') {
     if ((args.mode === 'feature') !== Object.hasOwn(args, 'feature_id')) {
       throw new Error('Supply feature_id exactly when mode is feature.');
@@ -365,6 +473,9 @@ function argumentsFor(definition, rawArgs) {
       ...(args.surface_id === undefined ? [] : [args.surface_id])].map(wireScalar);
   }
   const fields = Object.values(args).map(wireScalar);
+  if (name === 'creo_ring_sketch' && args.inner_diameter_mm >= args.outer_diameter_mm) {
+    throw new Error('inner_diameter_mm must be smaller than outer_diameter_mm.');
+  }
   if (name === 'creo_slot_cut' && args.length_mm <= args.width_mm) {
     throw new Error('length_mm must be greater than width_mm.');
   }
@@ -452,7 +563,7 @@ async function runDesktopRead(command, args, bridgeMessage) {
   if (!response.ok) response.message = desktopFailure(response);
   if (command === 'status') {
     response.bridge_message = bridgeMessage;
-    if (response.ok) response.available_tools = desktopCommands.map(name => `creo_${name}`);
+    if (response.ok) response.available_tools = [...desktopCommands, ...publicationReads].map(name => `creo_${name}`);
   }
   return { ...response, mode: 'desktop_read_only', read_only: true };
 }
@@ -461,22 +572,44 @@ function wireText(value) {
   return /[^\x00-\x7f]/.test(value) ? `~${Buffer.from(value, 'utf8').toString('hex')}` : value;
 }
 
-async function dispatch(command, args) {
+function requiresVersion(command, args = []) {
+  if (commands220.has(command) || (command === 'inspect' && args.length > 1)) return '2.2.0';
+  if (commands210.has(command) || (command === 'extrude_surface' && args.length > 3)) return '2.1.0';
+  if (clearanceCommands.has(command)) return '2.0.0';
+  return '1.9.0';
+}
+
+function supportsCommand(bridgeVersion, command, args = []) {
+  const supported = ['1.9.0', '2.0.0', '2.1.0', version];
+  const required = requiresVersion(command, args);
+  if (required === '1.9.0' && !commands190.has(command) && !['model_snapshot', 'export_bom'].includes(command)) return true;
+  return supported.indexOf(bridgeVersion) >= supported.indexOf(required);
+}
+
+async function dispatch(command, args, requiresView = false, connection) {
   let ready;
   try {
     ready = await readyRuntime();
   } catch (error) {
-    if (!(error instanceof BridgeUnavailable) || process.env.CREO2_DESKTOP_READ === '0') throw error;
-    if (!desktopCommands.includes(command)) {
+    if (!(error instanceof BridgeUnavailable) || process.env.CREO2_DESKTOP_READ === '0' || connection?.epoch) throw error;
+    if (requiresView || !desktopCommands.includes(command)) {
       throw new Error(`${error.message} This tool requires a dedicated Creo session started with start-creo.ps1.`);
     }
+    if (connection) connection.desktop = true;
     return runDesktopRead(command, args.map(wireText), error.message);
   }
-  if (ready.bridge_version !== version && (newCommands.has(command) ||
-      (desktopCommands.includes(command) && args.length && !new RegExp(modelPattern).test(args[0])))) {
-    throw new Error(`This request requires the ${version} Creo bridge. Save your work and restart the dedicated session with the new launcher.`);
+  if (connection) {
+    if (connection.desktop || (connection.epoch && connection.epoch !== ready.epoch)) throw new Error('Creo session changed during export. Retry.');
+    connection.epoch = ready.epoch;
   }
-  if (ready.bridge_version !== version && ready.bridge_version !== '1.7.2' && (args[0]?.includes('-') ||
+  const legacy = ![version, '2.1.0', '2.0.0', '1.9.0'].includes(ready.bridge_version);
+  if (connection && command === 'inspect' && args[1] === '1' && ready.bridge_version !== version) args = args.slice(0, 1);
+  if (!supportsCommand(ready.bridge_version, command, args) ||
+      (legacy && desktopCommands.includes(command) && args.length && !new RegExp(modelPattern).test(args[0]))) {
+    const required = requiresVersion(command, args);
+    throw new Error(`This request requires the ${required} Creo bridge or later. Save your work and restart the dedicated session with the new launcher.`);
+  }
+  if (legacy && ready.bridge_version !== '1.7.2' && (args[0]?.includes('-') ||
       (command === 'assembly_add_component' && args[1].includes('-')))) {
     throw new Error('Hyphenated model names require the 1.7.2 Creo bridge or later. Rebuild and restart the dedicated session.');
   }
@@ -486,7 +619,7 @@ async function dispatch(command, args) {
       throw new Error('The Creo bridge restarted while checking the connection.');
     }
     const upgrade = response.bridge_version !== version;
-    const available = tools.filter(entry => !upgrade || !newCommands.has(entry.command));
+    const available = tools.filter(entry => supportsCommand(response.bridge_version, entry.command));
     return { ...response, mode: 'dedicated', read_only: false, upgrade_required: upgrade,
       available_tools: available.map(entry => entry.definition.name) };
   }
@@ -561,6 +694,171 @@ async function savedModelPath(model, extension, kind) {
   return join(models, fileName);
 }
 
+function publicationSource(model, connection) {
+  let initialStamp, initialized = false;
+  return async (command, ...args) => {
+    const result = await dispatch(command, [model, ...args], false, connection);
+    if (!result.ok) {
+      const detail = result.message || `${result.stage} (TOOLKIT ${result.code})`;
+      throw new Error(`${command} failed: ${detail}`, { cause: result });
+    }
+    if (result.model?.toLowerCase() !== model) throw new Error('Unexpected model returned during export. Retry.');
+    if (!initialized) {
+      initialStamp = result.version_stamp;
+      initialized = true;
+    }
+    if (initialStamp !== result.version_stamp) throw new Error('The model version changed during export. Retry.');
+    const { ok, mode, read_only, ...data } = result;
+    return data;
+  };
+}
+
+async function assemblyData(read, includeMass, withBom) {
+  const paths = new Map();
+  let total, complete;
+  const inconsistent = () => new Error('Assembly changed or inconsistent paths found between pages. Retry.');
+  do {
+    const page = await read('assembly_tree', String(paths.size), '100', '1', includeMass ? '1' : '0');
+    total ??= page.total;
+    complete ??= page.complete;
+    if (!Number.isSafeInteger(total) || total < 0 || page.total !== total || page.complete !== complete ||
+        !Array.isArray(page.occurrences) || (paths.size < total && !page.occurrences.length)) throw inconsistent();
+    for (const item of page.occurrences) {
+      const key = item.path.join('/');
+      if (!key || paths.has(key)) throw inconsistent();
+      paths.set(key, item);
+    }
+    if (paths.size > total || page.next_offset !== (paths.size < total ? paths.size : null)) throw inconsistent();
+  } while (paths.size < total);
+  const tree = { complete, occurrences: [...paths.values()], total, next_offset: null };
+  if (!withBom) return { tree };
+  const bom = await read('assembly_bom');
+  if (bom.occurrences.length !== total || bom.complete !== complete) throw inconsistent();
+  bom.occurrences = bom.occurrences.map(entry => {
+    const key = entry.path.join('/');
+    const item = paths.get(key);
+    if (!item || entry.model !== item.model || entry.model_type !== item.model_type ||
+        entry.status !== item.feature_status || entry.available !== item.available) throw inconsistent();
+    paths.delete(key);
+    return item;
+  });
+  return { tree, bom };
+}
+
+async function snapshotData(read, args, withBom) {
+  const assembly = args.model_type === 'assembly';
+  const { tree, bom } = assembly ? await assemblyData(read, args.include_mass, withBom) : {};
+  const info = assembly ? await read('assembly_inspect') : await read('inspect', wireScalar(args.include_mass));
+  const snapshot = { ...info, ...tree, model_type: args.model_type, include_mass: args.include_mass, label: args.label };
+  return { snapshot, bom };
+}
+
+async function exportFiles(read, batch, args, requested, bom) {
+  const operations = [], files = new Set(), exports = [];
+  const drawing = requested.includes('drawing');
+  const sequence = drawing ? [...requested.filter(name => !['native', 'drawing'].includes(name)), 'drawing'] : requested;
+  for (const format of sequence) {
+    const result = await read('deliver', args.model_type, format, batch.release_id);
+    if (result.format !== format || !result.path) throw new Error(`Missing ${format} export.`);
+    const { path, pdf_path, ...details } = result;
+    for (const file of [path, pdf_path].filter(Boolean)) {
+      if (dirname(resolve(file)).toLowerCase() !== batch.directory.toLowerCase()) throw new Error('Unexpected export directory.');
+      files.add(basename(file).toLowerCase());
+    }
+    operations.push({ ...details, file: basename(path), pdf: pdf_path && basename(pdf_path), created_at: new Date().toISOString() });
+    exports.push(result);
+  }
+  const entries = await readdir(batch.directory, { withFileTypes: true });
+  const actual = new Map(entries.filter(entry => entry.isFile()).map(entry => [entry.name.toLowerCase(), entry.name]));
+  if (drawing || requested.includes('native')) {
+    const native = new Set();
+    for (const name of actual.keys()) {
+      const match = /^(.+\.(?:prt|asm))(?:\.\d+)?$/.exec(name);
+      if (!match) continue;
+      files.add(name);
+      native.add(match[1]);
+    }
+    const dependencies = bom?.occurrences.filter(item => item.available) ?? [];
+    for (const { model, model_type } of [args, ...dependencies]) {
+      const file = model.toLowerCase() + (model_type === 'part' ? '.prt' : '.asm');
+      if (!native.has(file)) throw new Error(`Missing native reference in backup: ${file}.`);
+    }
+  }
+  const paths = [...files].map(name => {
+    if (!actual.has(name)) throw new Error(`Missing export file: ${name}.`);
+    return join(batch.directory, actual.get(name));
+  });
+  return { operations, exports, files: paths };
+}
+
+async function publish(command, args) {
+  const connection = {};
+  if (commands220.has(command)) {
+    const ready = await readyRuntime().catch(error => {
+      if (!(error instanceof BridgeUnavailable)) throw error;
+      throw new Error(`${error.message} This tool requires a dedicated Creo session started with start-creo.ps1.`);
+    });
+    if (!supportsCommand(ready.bridge_version, command)) throw new Error('This request requires the 2.2.0 Creo bridge or later.');
+    connection.epoch = ready.epoch;
+  }
+  const { compareSnapshots, createRelease, writeBom, writeRelease, writeSnapshot } = await import('./release-files.mjs');
+  if (command === 'compare_snapshots') return { ok: true, ...await compareSnapshots(session, args.before_id, args.after_id) };
+  const read = publicationSource(args.model ?? args.assembly, connection);
+  const source = () => connection.desktop ? { mode: 'desktop_read_only', read_only: true } : { mode: 'dedicated' };
+  if (command === 'export_bom') {
+    const { bom } = await assemblyData(read, args.include_mass, true);
+    return { ok: true, ...source(), model: bom.model, version_stamp: bom.version_stamp, ...await writeBom(session, bom) };
+  }
+  if (command === 'model_snapshot') {
+    const { snapshot } = await snapshotData(read, args, false);
+    return { ok: true, ...source(), version_stamp: snapshot.version_stamp, ...await writeSnapshot(session, snapshot) };
+  }
+  const packageRequested = command === 'release_package';
+  const requested = packageRequested ? args.formats : [command === 'create_drawing' ? 'drawing' : args.format];
+  const { snapshot, bom } = packageRequested ? await snapshotData(read, args, true) : {};
+  const batch = await createRelease(session);
+  const { operations, exports, files } = await exportFiles(read, batch, args, requested, bom);
+  if (!packageRequested) return { ok: true, ...batch, ...exports[0], files };
+  const final = await snapshotData(read, args, false);
+  if (!isDeepStrictEqual(snapshot, final.snapshot)) throw new Error('Model changed during export. No package was published. Retry.');
+  const result = await writeRelease(session, { ...batch, snapshot, bom, files, operations, version });
+  return { ok: true, ...result, version_stamp: snapshot.version_stamp, operations };
+}
+
+async function runClearance(command, args) {
+  const first = args.first_path ?? args.keepout_path;
+  const second = args.second_path ?? args.under_path;
+  const excluded = args.exclude_pairs ?? [];
+  const used = new Set();
+  const exclusions = excluded.map(({ first_path, second_path }) => {
+    const paths = [wirePath(first_path), wirePath(second_path)].sort();
+    const key = paths.join(',');
+    if (paths[0] === paths[1] || used.has(key)) throw new Error('exclude_pairs requires unique pairs of distinct part paths.');
+    used.add(key);
+    return key;
+  });
+  if ((command === 'focus_pair' || command === 'minimum_distance') && wirePath(first) === wirePath(second)) {
+    throw new Error('first_path and second_path must identify distinct part instances.');
+  }
+  const mode = args.mode ?? (args.screenshot ? 'nearest' : 'none');
+  if (mode !== 'none') checkedValue(nameField, args.assembly, 'assembly');
+  const fields = [args.assembly, wirePath(first), wirePath(second), String(args.threshold_mm),
+    exclusions.join(';') || '-', mode, args.screenshot ? randomBytes(12).toString('hex') : '-'];
+  const result = await dispatch(command, fields, mode !== 'none');
+  if (!result.ok) return toolResult(result, true);
+  result.check = command;
+  result.scope = { first_path: first, second_path: second, exclude_pairs: excluded };
+  if (args.report) {
+    try {
+      const { writeClearanceReport } = await import('./clearance-report.mjs');
+      result.report = await writeClearanceReport(session, result);
+    } catch (error) {
+      result.report_error = error.message;
+    }
+  }
+  return toolResult(result);
+}
+
 function toolResult(data, isError = false) {
   return { content: [{ type: 'text', text: JSON.stringify(data) }], ...(isError ? { isError: true } : {}) };
 }
@@ -570,7 +868,10 @@ async function callTool(params) {
     if (!isObject(params) || typeof params.name !== 'string') throw new Error('A tool name is required.');
     const entry = tools.find(candidate => candidate.definition.name === params.name);
     if (!entry) throw new Error(`Unknown tool: ${params.name}.`);
-    const args = argumentsFor(entry.definition, Object.hasOwn(params, 'arguments') ? params.arguments : {});
+    const checked = checkedObject(entry.definition.inputSchema, Object.hasOwn(params, 'arguments') ? params.arguments : {});
+    if (clearanceCommands.has(entry.command)) return await runClearance(entry.command, checked);
+    if (publicationReads.includes(entry.command) || commands220.has(entry.command)) return toolResult(await publish(entry.command, checked));
+    const args = argumentsFor(entry.definition, checked);
     const response = await dispatch(entry.command, args).catch(error => {
       if (entry.command !== 'status') throw error;
       return { ok: false, message: error.message };
@@ -580,7 +881,8 @@ async function callTool(params) {
     if (response.ok && entry.command === 'save_assembly') response.path = await savedAssemblyPath(args[0]);
     return toolResult(response, !response.ok);
   } catch (error) {
-    return toolResult({ ok: false, message: error.message }, true);
+    const detail = error.cause?.ok === false ? error.cause : {};
+    return toolResult({ ...detail, ok: false, message: error.message }, true);
   }
 }
 
